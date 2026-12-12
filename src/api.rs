@@ -1,0 +1,111 @@
+// Telegram Bot API 客户端层：封装所有 HTTP 调用。
+// 需求：访问 Telegram 需走代理，且下载/删除/轮询是不同 API；集中在此，换 Local Bot API Server 只改 base 来源。
+// 思路：每个方法对应一个 Bot API 端点，统一用 rustls 的 reqwest client，统一解析 ok 字段与错误体。
+
+use anyhow::{anyhow, Context, Result};
+use serde_json::{json, Value};
+
+// 调 getUpdates 长轮询。
+// 需求：拿到新消息且不重复处理。
+// 思路：传 offset/timeout，并限定只要 message 类更新，降低无关负载。
+pub async fn get_updates(
+    client: &reqwest::Client,
+    base: &str,
+    offset: i64,
+    timeout: u64,
+) -> Result<Value> {
+    let url = format!("{}/getUpdates", base);
+    let response = client
+        .post(&url)
+        .json(&json!({
+            "offset": offset,
+            "timeout": timeout,
+            "allowed_updates": ["message"]
+        }))
+        .send()
+        .await
+        .context("getUpdates 请求失败")?;
+    let body = response.text().await.context("读取 getUpdates 响应失败")?;
+    let parsed: Value = serde_json::from_str(&body).context("getUpdates 响应不是合法 JSON")?;
+    if parsed.get("ok") != Some(&Value::Bool(true)) {
+        return Err(anyhow!("getUpdates 返回错误: {}", body));
+    }
+    Ok(parsed.get("result").cloned().unwrap_or(json!([])))
+}
+
+// 从 base（形如 <root>/bot<token>）拆出 API 根和 token。
+// 思路：token 里不含 "/bot"，rsplit_once 一次即可拆开。
+fn split_base(base: &str) -> (&str, &str) {
+    base.rsplit_once("/bot").unwrap_or((base, ""))
+}
+
+// 下载单个文件：先 getFile 换 file_path，再从 file 端点取二进制落盘。
+// 需求：Bot API 下载分两步；本地 Bot API Server 场景下 file 端点指向本地服务，可支持大文件。
+// 思路：云端地址是 <root>/file/bot<token>/<file_path>，本地服务结构一致，仅 root 不同。
+pub async fn download_file(
+    client: &reqwest::Client,
+    base: &str,
+    file_id: &str,
+    save_path: &std::path::Path,
+) -> Result<usize> {
+    let url = format!("{}/getFile", base);
+    let response = client
+        .post(&url)
+        .json(&json!({ "file_id": file_id }))
+        .send()
+        .await
+        .context("getFile 请求失败")?;
+    let body = response.text().await.context("读取 getFile 响应失败")?;
+    let parsed: Value = serde_json::from_str(&body).context("getFile 响应不是合法 JSON")?;
+    if parsed.get("ok") != Some(&Value::Bool(true)) {
+        return Err(anyhow!("getFile 返回错误: {}", body));
+    }
+    let file_path = parsed
+        .get("result")
+        .and_then(|r| r.get("file_path"))
+        .and_then(Value::as_str)
+        .context("getFile 响应缺少 file_path")?;
+
+    let (api_root, token) = split_base(base);
+    let file_url = format!(
+        "{}/file/bot{}/{}",
+        api_root,
+        token,
+        file_path.trim_start_matches('/')
+    );
+    let bytes = client
+        .get(&file_url)
+        .send()
+        .await
+        .context("下载文件请求失败")?
+        .bytes()
+        .await
+        .context("读取文件字节失败")?;
+    std::fs::write(save_path, &bytes)
+        .with_context(|| format!("写入文件失败: {:?}", save_path))?;
+    Ok(bytes.len())
+}
+
+// 删除一条消息。
+// 需求：下载成功后清理群里的转发消息。
+// 思路：调 deleteMessage；权限不足等错误交给调用方告警，不中断主循环。
+pub async fn delete_message(
+    client: &reqwest::Client,
+    base: &str,
+    chat_id: i64,
+    message_id: i64,
+) -> Result<()> {
+    let url = format!("{}/deleteMessage", base);
+    let response = client
+        .post(&url)
+        .json(&json!({ "chat_id": chat_id, "message_id": message_id }))
+        .send()
+        .await
+        .context("deleteMessage 请求失败")?;
+    let body = response.text().await.context("读取 deleteMessage 响应失败")?;
+    let parsed: Value = serde_json::from_str(&body).context("deleteMessage 响应不是合法 JSON")?;
+    if parsed.get("ok") != Some(&Value::Bool(true)) {
+        return Err(anyhow!("deleteMessage 返回错误: {}", body));
+    }
+    Ok(())
+}

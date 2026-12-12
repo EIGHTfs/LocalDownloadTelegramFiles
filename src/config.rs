@@ -1,0 +1,75 @@
+// 配置层：把所有运行参数收敛成 Config，集中读取与校验。
+// 需求：token、代理、下载目录等全部来自本地配置，代码不写死凭证或绝对路径；未来加配置只改这一处。
+// 思路：dotenvy 只填充未设置的变量，终端已设置的环境变量优先级更高；token 支持环境变量与文件两种来源。
+
+use anyhow::{anyhow, Context, Result};
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+
+// 全部运行配置的集合。
+// 需求：main 不再散落 env::var 调用，配置作为一个整体传递。
+// 思路：字段在 load() 里一次性解析好，使用方直接读字段，不做二次判断。
+pub struct Config {
+    pub base: String,
+    pub poll_timeout: u64,
+    pub download_dir: PathBuf,
+    pub delete_after: bool,
+    pub proxy_url: String,
+    pub client_timeout: Duration,
+    pub client_connect_timeout: Duration,
+}
+
+impl Config {
+    // 从环境/文件加载全部配置并校验。
+    // 需求：敏感凭证只能来自本地文件/环境；配置错误要在启动时明确报错，不静默用默认值。
+    // 思路：token 优先环境变量，为空则回退项目根目录 bot_TOKEN 文件；其余项缺失用默认值。
+    pub fn load() -> Result<Self> {
+        let _ = dotenvy::dotenv();
+
+        let token = match env::var("TELEGRAM_BOT_TOKEN") {
+            Ok(value) if !value.trim().is_empty() => value.trim().to_string(),
+            _ => fs::read_to_string("bot_TOKEN")
+                .context("TELEGRAM_BOT_TOKEN 未设置，且项目根目录找不到 bot_TOKEN 文件")?
+                .trim()
+                .to_string(),
+        };
+        if token.is_empty() {
+            return Err(anyhow!("bot token 为空，请检查 .env 或 bot_TOKEN 文件"));
+        }
+
+        let api_base = env_or("TELEGRAM_API_BASE", "https://api.telegram.org");
+        let poll_timeout = env_or("POLL_TIMEOUT_SECS", "25")
+            .parse::<u64>()
+            .context("POLL_TIMEOUT_SECS 必须是数字")?;
+        let download_dir = PathBuf::from(env_or("DOWNLOAD_DIR", "./downloads"));
+        let delete_after = env_or("DELETE_AFTER_DOWNLOAD", "true").eq_ignore_ascii_case("true");
+        let proxy_url = env_or("HTTPS_PROXY", "");
+
+        fs::create_dir_all(&download_dir)
+            .with_context(|| format!("无法创建下载目录 {:?}", download_dir))?;
+
+        // base 形如 https://api.telegram.org/bot<token>，所有 API 方法都拼在它后面。
+        let base = format!("{}/bot{}", api_base.trim_end_matches('/'), token);
+
+        Ok(Self {
+            base,
+            poll_timeout,
+            download_dir,
+            delete_after,
+            proxy_url,
+            client_timeout: Duration::from_secs(40),
+            client_connect_timeout: Duration::from_secs(10),
+        })
+    }
+}
+
+// 读取环境变量，缺失或空时用默认值。
+// 需求：集中一处，避免各调用点默认值不一致。
+fn env_or(key: &str, default: &str) -> String {
+    match env::var(key) {
+        Ok(value) if !value.trim().is_empty() => value,
+        _ => default.to_string(),
+    }
+}

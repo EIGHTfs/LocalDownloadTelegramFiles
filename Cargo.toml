@@ -1,0 +1,14 @@
+[package]
+name = "local-download-telegram-files"
+version = "0.1.0"
+edition = "2021"
+
+# 依赖刻意保持最小：用 rustls 纯 Rust TLS 替代 openssl，降低对系统 C 库的依赖。
+# 需求：Telegram 直连不通，程序需支持代理；解析 Bot API 的 JSON 响应；异步长轮询。
+# 思路：不用 teloxide 这类重型框架，直接用 reqwest + serde_json 拼 Bot API，依赖少、链接简单。
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+serde_json = "1"
+dotenvy = "0.15"
+anyhow = "1"

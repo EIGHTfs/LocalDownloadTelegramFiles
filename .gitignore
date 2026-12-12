@@ -1,0 +1,27 @@
+# Rust 构建产物
+/target
+
+# 本地配置与凭证（禁止入库）
+.env
+.env.local
+bot_TOKEN
+bot.pid
+config/subscription.txt
+config/*.yaml
+downloads/
+
+# 构建工具链（用户态 gcc sysroot、deb 缓存、代理/编译器二进制）——体积大且平台相关，不入库
+sysroot/
+debs/
+tool/mihomo-amd64
+tool/mihomo.gz
+tool/zig/
+tool/zig.tar.xz
+tool/bin/cc
+tool/*.log
+tool/mihomo.pid
+tool/cc-test
+
+*.log
+config/cache.db
+config/config/
