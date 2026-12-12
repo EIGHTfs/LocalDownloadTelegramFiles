@@ -53,16 +53,84 @@ pub fn extract_file_meta(message: &Value) -> Option<FileMeta> {
     None
 }
 
+// 从消息里提取"来源群"的标识（标题 + id），用于按来源群建子目录。
+// 原理解释（Telegram Bot API 官方文档 Message 对象原文）：
+//   "forward_origin: Optional. Information about the original message for forwarded messages."
+//   MessageOriginChat: "The message was originally sent on behalf of a chat to a group chat."
+//     —— 含 sender_chat（原始群）；type 为 "chat"。
+//   MessageOriginChannel: 从频道转发，含 chat（频道）；type 为 "channel"。
+//   MessageOriginHiddenUser: "the sender of the message decided to hide their identity" —— 取不到来源群。
+// 需求：按"被转发的原始群"分类；转发者隐藏来源时无法取到，退回用当前中转群。
+// 思路：优先取 forward_origin 里的群/频道，取不到再用消息所在的当前 chat。返回 (标题, id)。
+pub fn source_chat(message: &Value) -> (String, i64) {
+    // 兜底：当前消息所在的群（中转群）。
+    let fallback = message
+        .get("chat")
+        .map(|chat| {
+            (
+                chat.get("title").and_then(Value::as_str).unwrap_or("unknown").to_string(),
+                chat.get("id").and_then(Value::as_i64).unwrap_or(0),
+            )
+        })
+        .unwrap_or_else(|| ("unknown".to_string(), 0));
+
+    let Some(origin) = message.get("forward_origin") else {
+        return fallback;
+    };
+    let origin_type = origin.get("type").and_then(Value::as_str).unwrap_or("");
+
+    // 官方定义：type="chat" 时 sender_chat 是原始群；type="channel" 时 chat 是原始频道。
+    let source = match origin_type {
+        "chat" => origin.get("sender_chat"),
+        "channel" => origin.get("chat"),
+        // hidden_user / user 无群信息，用兜底的中转群。
+        _ => None,
+    };
+    if let Some(chat) = source {
+        let title = chat.get("title").and_then(Value::as_str).unwrap_or("unknown").to_string();
+        let id = chat.get("id").and_then(Value::as_i64).unwrap_or(0);
+        if id != 0 {
+            return (title, id);
+        }
+    }
+    fallback
+}
+
+// 按模板生成来源子目录名，替换 {name} / {id} 占位符并清洗成安全目录名。
+// 需求：用户可自定义格式，如 "[群名]-[id]" 或 "(id)群名"。
+// 思路：先替换占位符再统一清洗路径危险字符，避免群标题里的斜杠逃出下载目录。
+pub fn render_source_dir(template: &str, title: &str, id: i64) -> String {
+    let filled = template
+        .replace("{name}", title)
+        .replace("{id}", &id.to_string());
+    let cleaned: String = filled
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        format!("chat_{}", id)
+    } else {
+        trimmed.to_string()
+    }
+}
+
 // 计算文件落盘路径：默认直接用 Telegram 原始文件名（清洗后），不加时间戳前缀。
 // 需求：用户要看到和 Telegram 里一致的文件名；时间戳前缀破坏可读性。
 // 思路：同一文件已由 file_unique_id 去重，正常不会重复；仅当"目标名已存在但是另一个文件"时，
 //       才用 file_unique_id 短后缀区分，避免不同内容的文件互相覆盖（这种兜底只对冲突文件生效）。
-// 扩展点：GROUP_BY_SOURCE 打开后，可在这里读取 message 的 forward_from / forward_chat 拼一层来源子目录。
+// 分组：group_by_source 打开时，先拼一层来源群子目录（由 render_source_dir 生成）再放文件。
 pub fn path_for_message(
     download_dir: &PathBuf,
-    _message: &Value,
+    message: &Value,
     raw_name: &str,
     file_unique_id: &str,
+    group_by_source: bool,
+    dir_template: &str,
 ) -> PathBuf {
     let safe_name = sanitize_filename(raw_name);
     let base_name = if safe_name.is_empty() {
@@ -70,7 +138,24 @@ pub fn path_for_message(
     } else {
         safe_name
     };
-    let direct = download_dir.join(&base_name);
+
+    // 分组目录：按来源群拼一层子目录，文件落在其内。
+    // 需求：不同群的文件分开存放；目录名格式由配置模板决定。
+    // 思路：先算出基础落点（根目录或来源子目录），再做同名冲突检查。
+    let target_dir = if group_by_source {
+        let (title, id) = source_chat(message);
+        let subdir = render_source_dir(dir_template, &title, id);
+        let dir = download_dir.join(subdir);
+        // 目录不存在才创建；已存在时忽略错误（并发下另一个消息可能刚建过）。
+        if !dir.exists() {
+            let _ = std::fs::create_dir_all(&dir);
+        }
+        dir
+    } else {
+        download_dir.clone()
+    };
+
+    let direct = target_dir.join(&base_name);
     // 目标不存在就直接沿用原名；已存在（例如历史遗留的同名文件）才加指纹后缀区分。
     if !direct.exists() {
         return direct;
@@ -84,7 +169,7 @@ pub fn path_for_message(
         Some(extension) => format!("{}_{}.{}", stem, suffix, extension),
         None => format!("{}_{}", stem, suffix),
     };
-    download_dir.join(conflict_name)
+    target_dir.join(conflict_name)
 }
 
 // 清洗文件名：替换路径分隔符、控制字符与危险字符，防止逃出下载目录或产生非法文件名。

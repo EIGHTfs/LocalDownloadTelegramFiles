@@ -3,6 +3,7 @@
 // 思路：dotenvy 只填充未设置的变量，终端已设置的环境变量优先级更高；token 支持环境变量与文件两种来源。
 
 use anyhow::{anyhow, Context, Result};
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -19,6 +20,14 @@ pub struct Config {
     pub proxy_url: String,
     pub client_timeout: Duration,
     pub client_connect_timeout: Duration,
+    // 白名单：允许处理的 chat_id 集合。空集合 = 拒绝所有（默认安全，必须显式授权）。
+    // 需求：bot 被拉进任何群都不会擅自处理，除非运营者把该群 id 加入白名单。
+    pub allowed_chats: HashSet<i64>,
+    // 是否按来源群建子目录。
+    pub group_by_source: bool,
+    // 子目录名模板，占位符 {name}=群标题 {id}=群数字 id。
+    // Telegram 官方文档 forward_origin.sender_chat 提供原始群信息；用模板让用户自定义目录格式。
+    pub dir_template: String,
 }
 
 impl Config {
@@ -47,6 +56,25 @@ impl Config {
         let delete_after = env_or("DELETE_AFTER_DOWNLOAD", "true").eq_ignore_ascii_case("true");
         let proxy_url = env_or("HTTPS_PROXY", "");
 
+        // 白名单：逗号分隔的 chat_id。空 = 拒绝所有（用户选择的安全默认值）。
+        // 需求：运营者显式授权哪些群可被处理；未配置时不处理任何群消息。
+        // 思路：解析成 HashSet<i64>，忽略无法解析的项并告警，避免一个坏值让整个配置失败。
+        let allowed_chats: HashSet<i64> = env_or("ALLOWED_CHAT_IDS", "")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| match s.parse::<i64>() {
+                Ok(id) => Some(id),
+                Err(_) => {
+                    eprintln!("白名单忽略无效 chat_id: {}", s);
+                    None
+                }
+            })
+            .collect();
+
+        let group_by_source = env_or("GROUP_BY_SOURCE", "true").eq_ignore_ascii_case("true");
+        let dir_template = env_or("SOURCE_DIR_TEMPLATE", "{name}-{id}");
+
         fs::create_dir_all(&download_dir)
             .with_context(|| format!("无法创建下载目录 {:?}", download_dir))?;
 
@@ -61,6 +89,9 @@ impl Config {
             proxy_url,
             client_timeout: Duration::from_secs(40),
             client_connect_timeout: Duration::from_secs(10),
+            allowed_chats,
+            group_by_source,
+            dir_template,
         })
     }
 }

@@ -21,11 +21,16 @@ async fn main() -> Result<()> {
     let config = Config::load()?;
     // 项目名从 Cargo.toml 的包名读取，改包名时日志自动跟随，不在代码里写死。
     println!(
-        "{} 启动：下载目录 {:?}，下载后删除 {}",
+        "{} 启动：下载目录 {:?}，下载后删除 {}，白名单群数 {}，按来源分目录 {}",
         env!("CARGO_PKG_NAME"),
         config.download_dir,
-        config.delete_after
+        config.delete_after,
+        config.allowed_chats.len(),
+        config.group_by_source
     );
+    if config.allowed_chats.is_empty() {
+        eprintln!("警告：白名单为空，当前配置将拒绝处理所有群的文件消息");
+    }
 
     // 构建 HTTP 客户端：有代理就走代理，否则直连。
     // 需求：当前环境到 Telegram 直连不通，必须支持 HTTPS_PROXY。
@@ -79,6 +84,30 @@ async fn main() -> Result<()> {
             let Some(message_id) = msg.get("message_id").and_then(Value::as_i64) else {
                 continue;
             };
+
+            // /mychatid 命令：回复当前 chat 的 id，方便使用者把群加入白名单。
+            // 需求：使用者不知道往白名单填什么；命令让他自助获取，是白名单机制可用性的关键。
+            // 思路：命令处理放在白名单之前——未授权的群也能查自己 id（否则没法申请授权）。
+            //       纯文字命令，不含文件，处理完直接 continue。
+            if let Some(text) = msg.get("text").and_then(Value::as_str) {
+                if text.trim().starts_with("/mychatid") {
+                    let reply = format!("此群 chat_id: {}", chat_id);
+                    if let Err(err) =
+                        api::send_message(&client, &config.base, chat_id, &reply).await
+                    {
+                        eprintln!("回复 /mychatid 失败: {}", err);
+                    }
+                    continue;
+                }
+            }
+
+            // 白名单过滤：只有显式授权的群才处理文件。
+            // 需求：白名单为空 = 拒绝所有（安全默认，避免 bot 被拉进任意群就下载）。
+            // 思路：白名单外的群直接跳过，不下载不删消息，也不打印文件相关日志（避免噪音）。
+            if !config.allowed_chats.contains(&chat_id) {
+                continue;
+            }
+
             let Some(meta) = message::extract_file_meta(msg) else {
                 continue;
             };
@@ -86,12 +115,14 @@ async fn main() -> Result<()> {
             // 去重：file_unique_id 相同即同一文件，跳过下载但仍按配置删消息。
             // 需求：同一文件重复转发只下一份（file_id 每次转发都变，不能用来判断）。
             let is_duplicate = seen.contains(&meta.file_unique_id);
-            // 路径决策集中在 message::path_for_message，按来源分目录只改那一处。
+            // 路径决策集中在 message::path_for_message，按来源群分目录由 GROUP_BY_SOURCE 控制。
             let save_path = message::path_for_message(
                 &config.download_dir,
                 msg,
                 &meta.name,
                 &meta.file_unique_id,
+                config.group_by_source,
+                &config.dir_template,
             );
             if is_duplicate {
                 println!("跳过重复文件: {} (unique_id={})", meta.name, meta.file_unique_id);

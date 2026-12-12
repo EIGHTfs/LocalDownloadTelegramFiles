@@ -86,6 +86,30 @@ pub async fn download_file(
     Ok(bytes.len())
 }
 
+// 发送一条文本消息。
+// 需求：/mychatid 命令要把当前群 id 回复给用户，方便其加入白名单。
+// 思路：调 sendMessage；回复失败只告警，不影响主循环。
+pub async fn send_message(
+    client: &reqwest::Client,
+    base: &str,
+    chat_id: i64,
+    text: &str,
+) -> Result<()> {
+    let url = format!("{}/sendMessage", base);
+    let response = client
+        .post(&url)
+        .json(&json!({ "chat_id": chat_id, "text": text }))
+        .send()
+        .await
+        .context("sendMessage 请求失败")?;
+    let body = response.text().await.context("读取 sendMessage 响应失败")?;
+    let parsed: Value = serde_json::from_str(&body).context("sendMessage 响应不是合法 JSON")?;
+    if parsed.get("ok") != Some(&Value::Bool(true)) {
+        return Err(anyhow!("sendMessage 返回错误: {}", body));
+    }
+    Ok(())
+}
+
 // 删除一条消息。
 // 需求：下载成功后清理群里的转发消息。
 // 思路：调 deleteMessage；权限不足等错误交给调用方告警，不中断主循环。

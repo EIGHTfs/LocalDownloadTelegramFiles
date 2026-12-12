@@ -1,11 +1,12 @@
 # local-download-telegram-files
 
-转发即下载、下完即删的 Telegram Bot（Rust 最小可运行版）。
+转发即下载、下完即删的 Telegram Bot（Rust）。
 
 - 免 Telegram API ID：走 Bot API，只需 @BotFather 发的 bot token
 - 平台无关：纯 Rust（reqwest + rustls），无 openssl/C 库依赖，可在 NAS / 电脑 / Termux 构建
 - 自动去重：以 Telegram 的 `file_unique_id` 为指纹，同一文件重复转发只下载一份（记录保存在 `downloads/.seen.json`，重启不丢）
-- 扩展预留：下载目录按来源分组的开关与函数入口已留好
+- 白名单：只处理授权群，避免 bot 被拉进任意群就下载
+- 按来源群分类：按被转发的原始群建子文件夹，目录名格式可配置
 
 ## 前置准备（Telegram 侧）
 
@@ -20,30 +21,63 @@
 cp .env.example .env
 #   编辑 .env，填入 TELEGRAM_BOT_TOKEN
 
-# 2. 启动代理（Telegram 直连不通时必做）
+# 2. 拿群 id 并加入白名单（关键，白名单为空会拒绝所有消息）
+#    把 bot 拉进群后，在群里发 /mychatid，bot 回复该群 id
+#    把该 id 填入 .env 的 ALLOWED_CHAT_IDS（多个用逗号分隔）
+
+# 3. 启动代理（Telegram 直连不通时必做）
 #    把订阅地址写进 config/subscription.txt（一行 URL），然后：
 bash tool/start-proxy.sh
 
-# 3. 构建并运行
-cargo run --release
+# 4. 构建并运行
+bash build.sh
+setsid ./target/release/local-download-telegram-files
 ```
 
-构建产物在 `target/release/local-download-telegram-files`。
+也可用 `cargo run --release`（需先保证 C 工具链环境变量已配，见 build.sh）。
+
+## 白名单与共享
+
+- `ALLOWED_CHAT_IDS` 逗号分隔，空 = 拒绝所有（安全默认）
+- 使用者自助：拉 bot 进群 → 发 `/mychatid` → 把回复的 id 填进配置
+- 共享场景：一个 bot 服务多个使用者时，运营者把所有使用者的群 id 列进白名单即可；使用者无需自己申请 bot
+
+## 按来源群分类
+
+- `GROUP_BY_SOURCE=true` 时，文件存到 `DOWNLOAD_DIR/<来源子目录>/`
+- 目录名由 `SOURCE_DIR_TEMPLATE` 决定，占位符 `{name}`=群标题、`{id}`=群数字 id
+  - 默认 `{name}-{id}` → 如 `资源群--1001234567890`
+  - 可改为 `(id){name}` → 如 `(-1001234567890)资源群`
+- 来源取自 Telegram 官方 `forward_origin` 字段：
+  - 官方文档原文："forward_origin: Optional. Information about the original message for forwarded messages."
+  - 从群转发（`MessageOriginChat`）：取 `sender_chat`（原始群）
+  - 从频道转发（`MessageOriginChannel`）：取 `chat`（频道）
+  - 转发者隐藏来源（`MessageOriginHiddenUser`，官方原文 "the sender of the message decided to hide their identity"）：取不到，退回当前中转群
+
+## 画质说明（重要限制）
+
+**视频按"转发到群里时的那份画质"下载，无法取回原始最高画质。**
+
+原理（Telegram Bot API 官方机制）：bot 收到的 `file_id` 指向"这条转发消息里承载的文件版本"，getFile 下载的就是它。转发时如果没选"原画质"，Telegram 客户端发送的是压缩版本，那个版本就是 bot 能拿到的全部；原始上传文件不会被 `file_id` 暴露。想要原画质，只能在转发时勾选"作为原画质发送"——这是发送方客户端的选择，程序无法补救。
 
 ## 大文件（>20MB）
 
 官方云端 Bot API 下载上限约 20MB。要下大文件，需自建 Local Bot API Server，
 然后把 `.env` 的 `TELEGRAM_API_BASE` 改为本地服务地址（如 `http://127.0.0.1:8081`）。
-最小版默认用云端，先转小文件验证即可。
+注意：Local Bot API Server 属另一套部署组件，本版本未内置，接入前需核实其是否引入额外的 API 凭证要求。
 
 ## 目录结构
 
-- `src/main.rs`：主逻辑（长轮询 → 识别文件消息 → 下载 → 可选删除）
-- `tool/mihomo-amd64`：代理程序（已下载，被 .gitignore 忽略）
-- `tool/start-proxy.sh`：代理启动脚本（从 config/subscription.txt 读订阅，不落明文到命令行历史）
+- `src/main.rs`：流程编排（长轮询 → 白名单过滤 → 命令处理 → 下载 → 删除）
+- `src/config.rs`：配置读取（token/白名单/分组模板等）
+- `src/api.rs`：Telegram Bot API 调用（getUpdates/getFile/download/delete/sendMessage）
+- `src/message.rs`：消息解析（文件提取、来源群识别、路径决策）
+- `src/dedup.rs`：去重记录读写
+- `src/model.rs`：数据结构
+- `tool/`：代理与构建工具（mihomo、用户态 gcc 脚本，均不入库）
 - `downloads/`：下载落盘目录（自动生成，被忽略）
 
 ## 安全说明
 
-- token、订阅地址都只在本地 `.env` / `config/subscription.txt`，均已 gitignore
-- 这两个文件不要发给任何人，也不要提交到任何仓库
+- token、订阅地址都只在本地 `.env` / `config/subscription.txt` / `bot_TOKEN`，均已 gitignore
+- 这些文件不要发给任何人，也不要提交到任何仓库
