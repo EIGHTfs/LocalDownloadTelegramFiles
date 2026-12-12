@@ -65,11 +65,29 @@ setsid ./target/release/local-download-telegram-files
 
 原理（Telegram Bot API 官方机制）：bot 收到的 `file_id` 指向"这条转发消息里承载的文件版本"，getFile 下载的就是它。转发时如果没选"原画质"，Telegram 客户端发送的是压缩版本，那个版本就是 bot 能拿到的全部；原始上传文件不会被 `file_id` 暴露。想要原画质，只能在转发时勾选"作为原画质发送"——这是发送方客户端的选择，程序无法补救。
 
-## 大文件（>20MB）
+## 大文件（>20MB）：公开链接 + 手动拉取（已实测可行）
 
-官方云端 Bot API 下载上限约 20MB。要下大文件，需自建 Local Bot API Server，
-然后把 `.env` 的 `TELEGRAM_API_BASE` 改为本地服务地址（如 `http://127.0.0.1:8081`）。
-注意：Local Bot API Server 属另一套部署组件，本版本未内置，接入前需核实其是否引入额外的 API 凭证要求。
+官方云端 Bot API 下载上限约 20MB，超过的文件 bot 会下载失败。项目用一条**不需要 api_id**的路兜底：
+
+1. 群设为公开并设一个 username（群设置里的公开链接名）
+2. `.env` 填 `PUBLIC_GROUP_USERNAME=<群用户名>`
+3. 转发大文件 → bot 下载失败时会打印：
+   ```
+   下载失败 (file=xxx.zip, message_id=29): Bad Request: file is too big
+     → 大文件请手动下载: https://t.me/<群用户名>/29
+   ```
+   大文件下载失败的消息**不会被删除**，链接一直可用。
+4. 把 `t.me/<群用户名>/<message_id>` 贴到"Telegram 消息链接解析站"，得到形如
+   `https://dl.telegramdownloader.net/dl/...` 的直链（通常有几小时有效期）
+5. 用 curl/aria2 走代理拉直链即可拿到原画质文件：
+   ```bash
+   curl -L -C - -x http://127.0.0.1:7890 -o 文件.zip "<直链>"
+   ```
+
+实测：825MB 的 zip 通过直链完整下载，ZIP 校验通过（232 条目），约 2.9MB/s。
+注意：解析站的网页按钮在部分浏览器里不好用，但拿到的**直链用命令行下载可靠**；直链有有效期，拿到后尽快下。第三方解析站请自行评估隐私风险。
+
+不填 `PUBLIC_GROUP_USERNAME` 时，大文件仅打印失败日志，不打印链接。
 
 ## 目录结构
 

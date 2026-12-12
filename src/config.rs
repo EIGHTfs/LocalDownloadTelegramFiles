@@ -28,6 +28,9 @@ pub struct Config {
     // 子目录名模板，占位符 {name}=群标题 {id}=群数字 id。
     // Telegram 官方文档 forward_origin.sender_chat 提供原始群信息；用模板让用户自定义目录格式。
     pub dir_template: String,
+    // 公开群的 username（不含 @）。群设为公开并设用户名后，
+    // 大文件（>20MB，Bot API 下不了）可拼 t.me/<username>/<message_id> 链接交给网页下载器手动拉取。
+    pub public_group_username: String,
 }
 
 impl Config {
@@ -74,6 +77,15 @@ impl Config {
 
         let group_by_source = env_or("GROUP_BY_SOURCE", "true").eq_ignore_ascii_case("true");
         let dir_template = env_or("SOURCE_DIR_TEMPLATE", "{name}-{id}");
+        // 公开群 username：用于给大文件生成可手动下载的 t.me 链接；留空则不打印链接。
+        // 需求：Bot API 下载上限 20MB，大文件需靠公开消息链接 + 网页下载器手动拉取。
+        // 思路：username 来自用户在 Telegram 群设置里设的公开链接名，这里只做配置读取与简单清洗。
+        let public_group_username = env_or("PUBLIC_GROUP_USERNAME", "")
+            .trim()
+            .trim_start_matches('@')
+            .trim_start_matches("https://t.me/")
+            .trim_start_matches("t.me/")
+            .to_string();
 
         fs::create_dir_all(&download_dir)
             .with_context(|| format!("无法创建下载目录 {:?}", download_dir))?;
@@ -92,6 +104,7 @@ impl Config {
             allowed_chats,
             group_by_source,
             dir_template,
+            public_group_username,
         })
     }
 }

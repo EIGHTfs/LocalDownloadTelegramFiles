@@ -6,6 +6,7 @@
 mod api;
 mod config;
 mod dedup;
+mod large_file;
 mod message;
 mod model;
 
@@ -124,27 +125,50 @@ async fn main() -> Result<()> {
                 config.group_by_source,
                 &config.dir_template,
             );
+
+            // 下载结果决定消息去留：只有大文件需手动下载时保留消息，其余情况（已下载/重复）按配置删。
+            // 需求：t.me 链接随消息存在，删了大文件就没法下载了。
+            let mut keep_for_manual = false;
             if is_duplicate {
                 println!("跳过重复文件: {} (unique_id={})", meta.name, meta.file_unique_id);
             } else {
-                match api::download_file(&client, &config.base, &meta.file_id, &save_path).await {
-                    Ok(size) => {
-                        println!("已下载: {:?} ({} 字节)", save_path, size);
+                // 下载统一走适配层：小文件走 Bot API，大文件适配层给出 t.me 手动链接线索。
+                // 业务层不关心底层通道，只按 outcome 决定记账与是否删消息。
+                match large_file::download(
+                    &client,
+                    &config.base,
+                    &meta.file_id,
+                    message_id,
+                    &config.public_group_username,
+                    &save_path,
+                )
+                .await?
+                {
+                    large_file::DownloadOutcome::Downloaded(size) => {
+                        println!(
+                            "已下载: {:?} ({} 字节) [chat_id={} message_id={}]",
+                            save_path, size, chat_id, message_id
+                        );
                         // 下载成功后立即记录指纹；写失败只告警，不影响已下载的文件。
                         seen.insert(meta.file_unique_id.clone());
                         if let Err(err) = dedup::save_seen(&config.download_dir, &seen) {
                             eprintln!("保存去重记录失败: {}", err);
                         }
                     }
-                    Err(err) => {
-                        eprintln!("下载失败 (file_id={}): {}", meta.file_id, err);
-                        continue;
+                    large_file::DownloadOutcome::NeedsManual { url, reason } => {
+                        eprintln!("下载失败 (file={}, message_id={}): {}", meta.name, message_id, reason);
+                        match url {
+                            Some(link) => eprintln!("  → 大文件请手动下载: {}", link),
+                            None => eprintln!("  → 未配置公开群 username，无法生成手动下载链接"),
+                        }
+                        // 需手动下载：保留消息，不删。
+                        keep_for_manual = true;
                     }
                 }
             }
 
-            // 下载成功后按配置删除原消息；删除失败只告警，不影响后续消息处理。
-            if config.delete_after {
+            // 按配置删除原消息；大文件需手动下载时 keep_for_manual=true，消息保留供下载。
+            if config.delete_after && !keep_for_manual {
                 if let Err(err) =
                     api::delete_message(&client, &config.base, chat_id, message_id).await
                 {
