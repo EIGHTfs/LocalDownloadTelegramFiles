@@ -38,21 +38,26 @@ setsid ./target/release/local-download-telegram-files
 
 ## 白名单与共享
 
-- `ALLOWED_CHAT_IDS` 逗号分隔，空 = 拒绝所有（安全默认）
+- `ALLOWED_CHAT_IDS` 逗号分隔，**可填多个群**（如 `-1001111111111,-1002222222222`），空 = 拒绝所有（安全默认）
 - 使用者自助：拉 bot 进群 → 发 `/mychatid` → 把回复的 id 填进配置
 - 共享场景：一个 bot 服务多个使用者时，运营者把所有使用者的群 id 列进白名单即可；使用者无需自己申请 bot
 
 ## 按来源群分类
 
 - `GROUP_BY_SOURCE=true` 时，文件存到 `DOWNLOAD_DIR/<来源子目录>/`
-- 目录名由 `SOURCE_DIR_TEMPLATE` 决定，占位符 `{name}`=群标题、`{id}`=群数字 id
-  - 默认 `{name}-{id}` → 如 `资源群--1001234567890`
+- 目录名由 `SOURCE_DIR_TEMPLATE` 决定，占位符：
+  - `{name}`=来源群标题、`{id}`=来源群数字 id
+  - `{sender_id}`=发送者数字 id、`{sender_name}`=发送者用户名/名字
+  - 模板里的 `/` 表示多级子目录
+  - 默认 `{name}-{id}/[{sender_id}]{sender_name}` → 如 `资源群--1001234567890/[123456789]Alex`
   - 可改为 `(id){name}` → 如 `(-1001234567890)资源群`
-- 来源取自 Telegram 官方 `forward_origin` 字段：
+- 来源群取自 Telegram 官方 `forward_origin` 字段：
   - 官方文档原文："forward_origin: Optional. Information about the original message for forwarded messages."
   - 从群转发（`MessageOriginChat`）：取 `sender_chat`（原始群）
   - 从频道转发（`MessageOriginChannel`）：取 `chat`（频道）
   - 转发者隐藏来源（`MessageOriginHiddenUser`，官方原文 "the sender of the message decided to hide their identity"）：取不到，退回当前中转群
+- 发送者取自转发的 `forward_origin.sender_user`（官方原文 "The message was originally sent by a known user"），
+  兜底本群直接发送消息的 `from` 字段；隐藏转发只有 `sender_user_name`（官方原文 "Name of the user that sent the message originally"），无 id（模板中 `{sender_id}` 为 0）
 
 ## 画质说明（重要限制）
 

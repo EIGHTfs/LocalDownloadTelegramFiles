@@ -53,6 +53,24 @@ pub fn extract_file_meta(message: &Value) -> Option<FileMeta> {
     None
 }
 
+// 清洗单个目录组件值：把路径危险字符替换为下划线。
+// 需求：群标题（title）与发送者显示名可能含 "/" 等字符，直接拼进目录会生成意外层级。
+// 思路：在"取值处"清洗（source_chat / sender_info 返回值时），
+//       这样模板里的 "/" 就是纯粹的目录分隔符，render 阶段无需再猜测清洗，逻辑清晰。
+//       Telegram username 只含字母数字下划线（不含 /），但首名/群标题是任意显示名，必须清洗。
+fn clean_component(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() { "unknown".to_string() } else { trimmed.to_string() }
+}
+
 // 从消息里提取"来源群"的标识（标题 + id），用于按来源群建子目录。
 // 原理解释（Telegram Bot API 官方文档 Message 对象原文）：
 //   "forward_origin: Optional. Information about the original message for forwarded messages."
@@ -68,7 +86,7 @@ pub fn source_chat(message: &Value) -> (String, i64) {
         .get("chat")
         .map(|chat| {
             (
-                chat.get("title").and_then(Value::as_str).unwrap_or("unknown").to_string(),
+                chat.get("title").and_then(Value::as_str).map(clean_component).unwrap_or_else(|| "unknown".to_string()),
                 chat.get("id").and_then(Value::as_i64).unwrap_or(0),
             )
         })
@@ -87,7 +105,7 @@ pub fn source_chat(message: &Value) -> (String, i64) {
         _ => None,
     };
     if let Some(chat) = source {
-        let title = chat.get("title").and_then(Value::as_str).unwrap_or("unknown").to_string();
+        let title = chat.get("title").and_then(Value::as_str).map(clean_component).unwrap_or_else(|| "unknown".to_string());
         let id = chat.get("id").and_then(Value::as_i64).unwrap_or(0);
         if id != 0 {
             return (title, id);
@@ -96,22 +114,77 @@ pub fn source_chat(message: &Value) -> (String, i64) {
     fallback
 }
 
-// 按模板生成来源子目录名，替换 {name} / {id} 占位符并清洗成安全目录名。
-// 需求：用户可自定义格式，如 "[群名]-[id]" 或 "(id)群名"。
-// 思路：先替换占位符再统一清洗路径危险字符，避免群标题里的斜杠逃出下载目录。
-pub fn render_source_dir(template: &str, title: &str, id: i64) -> String {
+// 从消息里提取"发送者"的标识（数字 id + 显示名），供目录模板的 {sender_id}/{sender_name} 使用。
+// 原理解释（Telegram Bot API 官方文档原文）：
+//   MessageOriginUser: "The message was originally sent by a known user." —— 含 sender_user（User 对象，有 id/username/first_name）。
+//   MessageOriginHiddenUser: "The message was originally sent by an unknown user." —— 只有 sender_user_name（字符串名，无 id）。
+//   Message 的 from 字段：发送该消息的用户（本群直接发送、非转发时可用）。
+// 需求：发送者用户名和 id 也要能配置进目录。
+// 思路：优先级 = 转发来源的 sender_user > 隐藏转发的 sender_user_name > 本群 from；
+//       返回 (id, name)，id 为 0 表示未知（隐藏转发），name 缺失时用 "unknown"。
+pub fn sender_info(message: &Value) -> (i64, String) {
+    // 优先：转发的原始发送者。
+    if let Some(origin) = message.get("forward_origin") {
+        let origin_type = origin.get("type").and_then(Value::as_str).unwrap_or("");
+        if origin_type == "user" {
+            if let Some(user) = origin.get("sender_user") {
+                return user_identity(user);
+            }
+        }
+        if origin_type == "hidden_user" {
+            // 官方只给名字，没有 id。
+            let name = clean_component(
+                origin
+                    .get("sender_user_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+            );
+            return (0, name);
+        }
+    }
+    // 兜底：本群直接发送时的 from 字段。
+    if let Some(user) = message.get("from") {
+        return user_identity(user);
+    }
+    (0, "unknown".to_string())
+}
+
+// 从 User 对象里取 (id, 显示名)。显示名优先 username，其次 first_name + last_name。
+// 思路：username 稳定且无空格；没有 username 时用名拼接，避免空名。
+fn user_identity(user: &Value) -> (i64, String) {
+    let id = user.get("id").and_then(Value::as_i64).unwrap_or(0);
+    let name = if let Some(username) = user.get("username").and_then(Value::as_str) {
+        clean_component(username)
+    } else {
+        let first = user.get("first_name").and_then(Value::as_str).unwrap_or("");
+        let last = user.get("last_name").and_then(Value::as_str).unwrap_or("");
+        let joined = if last.is_empty() {
+            first.to_string()
+        } else {
+            format!("{} {}", first, last)
+        };
+        clean_component(&joined)
+    };
+    (id, name)
+}
+
+// 按模板生成来源子目录名，替换 {name} / {id} / {sender_id} / {sender_name} 占位符并清洗。
+// 需求：用户可自定义格式，如 "[群名]-[id]/[{发送者id}]{发送者用户名}"。
+// 思路：所有值在取值处已由 clean_component 清洗干净，这里只做纯占位符替换；
+//       模板里的 "/" 是用户显式写的目录分隔符，原样保留，不再二次清洗。
+pub fn render_source_dir(
+    template: &str,
+    title: &str,
+    id: i64,
+    sender_id: i64,
+    sender_name: &str,
+) -> String {
     let filled = template
         .replace("{name}", title)
-        .replace("{id}", &id.to_string());
-    let cleaned: String = filled
-        .chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            c if c.is_control() => '_',
-            c => c,
-        })
-        .collect();
-    let trimmed = cleaned.trim();
+        .replace("{id}", &id.to_string())
+        .replace("{sender_id}", &sender_id.to_string())
+        .replace("{sender_name}", sender_name);
+    let trimmed = filled.trim();
     if trimmed.is_empty() {
         format!("chat_{}", id)
     } else {
@@ -144,7 +217,8 @@ pub fn path_for_message(
     // 思路：先算出基础落点（根目录或来源子目录），再做同名冲突检查。
     let target_dir = if group_by_source {
         let (title, id) = source_chat(message);
-        let subdir = render_source_dir(dir_template, &title, id);
+        let (sender_id, sender_name) = sender_info(message);
+        let subdir = render_source_dir(dir_template, &title, id, sender_id, &sender_name);
         let dir = download_dir.join(subdir);
         // 目录不存在才创建；已存在时忽略错误（并发下另一个消息可能刚建过）。
         if !dir.exists() {
