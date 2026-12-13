@@ -26,3 +26,5 @@ tool/cc-test
 *.log
 config/cache.db
 config/config/
+node_modules/
+node_modules.orig/

@@ -1,17 +1,11 @@
 // tg-dl-bot 主程序：只做流程组装——加载配置→建 HTTP 客户端→跑消息主循环。
 // 需求意图：把想保存的文件转发进自建群，bot 自动下载到本地；下载成功后按配置删除群里那条消息。
-// 设计约束：各职责已拆到独立模块（config/api/model/dedup/message），这里只编排，不放具体实现。
-//          免 Telegram API ID（走 Bot API）；平台无关（reqwest + rustls，不依赖系统 openssl）。
-
-mod api;
-mod config;
-mod dedup;
-mod large_file;
-mod message;
-mod model;
+// 设计约束：各职责实现在 lib crate（src/lib.rs 暴露的模块），这里只编排，不放具体实现；
+//          独立测试文件放在 tests/，可直接 import lib 的 pub 模块。免 Telegram API ID（走 Bot API）。
 
 use anyhow::{Context, Result};
-use config::Config;
+use local_download_telegram_files::{api, dedup, large_file, message};
+use local_download_telegram_files::config::Config;
 use serde_json::Value;
 use std::time::Duration;
 
