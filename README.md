@@ -58,7 +58,11 @@ bash build.sh
 - 下载前先占用锁（进程内 Mutex + `downloads/.locks/<uid>/` 锁目录）：
   - 已 `done` 或正在下载 → 跳过，不会重复下
   - 状态 `downloading` 但进程已崩（锁目录 pid 失效）→ 续传
-- 大文件用 `curl -C -` 续传中断的半成品，不会从头重下
+- 下载先写 `文件名.part`，完整后 rename 为最终名；半成品一眼可见
+- 大文件用 `curl -C -` 从 `.part` 断点续传，不会从头重下
+- **重启自动恢复**：状态表里 `downloading` 任务含完整上下文（file_id/message_id/文件名/路径），
+  bot 启动时自动重建任务续传，无需用户重新转发；两站都失败时优雅降级、保留消息待下次重试
+- 状态文件损坏时扫残留 `.part` 告警（推不出 message_id，无法自动换站，需人工处理）
 - 锁目录在 `downloads/` 内（已 gitignore）；状态文件旧格式（纯数组）自动兼容为 done
 
 ## 单元测试

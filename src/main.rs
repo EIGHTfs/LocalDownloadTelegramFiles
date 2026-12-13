@@ -51,6 +51,41 @@ async fn main() -> Result<()> {
     // 需求：动态判定体验，不让一个限流中的站持续拖慢下载。
     let resolver_health = large_file::ResolverHealth::default();
 
+    // 启动自动恢复：重启后不该要求用户重新转发，bot 自己从状态表恢复未完成任务。
+    // 需求：用户明确要求"重启就续传"——bot 知道消息（状态表里有完整上下文）。
+    // 思路：recoverable_tasks 取出锁已失效的 pending 任务，逐个重新占用并续传；
+    //       恢复不删消息（消息可能还在群里，交给正常流程处理）。
+    let recoverable = coordinator.recoverable_tasks();
+    if !recoverable.is_empty() {
+        println!("检测到 {} 个未完成下载任务，自动恢复", recoverable.len());
+        for task in recoverable {
+            // 恢复时重新走 try_acquire 拿锁（此刻锁已失效，应成功）；resume=true 强制续传。
+            let (acquired, _) = coordinator.try_acquire(&task);
+            if !acquired {
+                continue;
+            }
+            let save_path = std::path::PathBuf::from(&task.save_path);
+            let ok = process_task(
+                &client,
+                &config,
+                &resolver_health,
+                &coordinator,
+                &task,
+                &save_path,
+                true, // 恢复即续传
+            )
+            .await;
+            println!("恢复任务 {} : {}", task.name, if ok { "成功" } else { "失败，保留消息待重试" });
+        }
+    }
+    // .part 兜底：状态表丢失时，扫描残留的半成品并告警。
+    // 需求：状态文件损坏/丢失时仍能发现"有没下完的文件"，不静默忽略；
+    //       但 .part 文件名推不出 message_id/直链，无法自动换站续传——故只告警，提示人工处理。
+    let orphan_parts = dedup::scan_part_files(&config.download_dir);
+    for part in &orphan_parts {
+        eprintln!("发现无状态记录的半成品（无法自动恢复，请人工处理）: {:?}", part);
+    }
+
     // 长轮询主循环：offset 用"已处理 update_id + 1"推进，保证消息不重不漏。
     // 需求：稳定收消息且失败能自恢复；无消息时长轮询自然挂起，不空转打爆 API。
     let mut offset: i64 = 0;
@@ -113,10 +148,8 @@ async fn main() -> Result<()> {
                 continue;
             };
 
-            // 先占下载权（防并发），再决定是否续传。
-            // 需求：同一文件重复转发/重复进程都不能并发下载；中断的半成品要续传而非重下。
-            // 思路：try_acquire 内部用 Mutex + 锁目录原子判断；acquired=false 说明已 done 或正在下载，跳过。
-            let (acquired, resume) = coordinator.try_acquire(&meta.file_unique_id);
+            // 先算落盘路径，再构造完整任务上下文交给协调器占用下载权。
+            // 需求：状态表要存 save_path 才能重启恢复；所以 path_for_message 必须在 try_acquire 前。
             // 路径决策集中在 message::path_for_message，按来源群分目录由 GROUP_BY_SOURCE 控制。
             let save_path = message::path_for_message(
                 &config.download_dir,
@@ -126,6 +159,16 @@ async fn main() -> Result<()> {
                 config.group_by_source,
                 &config.dir_template,
             );
+            // 完整任务上下文：重启恢复所需（file_id/message_id/name/save_path/unique_id）。
+            // 思路：try_acquire 内部用 Mutex + 锁目录原子判断；acquired=false 说明已 done 或正在下载，跳过。
+            let task = dedup::PendingTask {
+                file_id: meta.file_id.clone(),
+                file_unique_id: meta.file_unique_id.clone(),
+                message_id,
+                name: meta.name.clone(),
+                save_path: save_path.to_string_lossy().to_string(),
+            };
+            let (acquired, resume) = coordinator.try_acquire(&task);
 
             // 下载结果决定消息去留：只有大文件需手动下载时保留消息，其余情况（已下载/被占用）按配置删。
             // 注意：被占用(acquired=false)时不删消息——对方可能还在下，删了没法追溯。
@@ -137,55 +180,19 @@ async fn main() -> Result<()> {
                 if resume {
                     println!("检测到中断残留，续传: {} (unique_id={})", meta.name, meta.file_unique_id);
                 }
-                // 下载统一走适配层：小文件走 Bot API，大文件适配层给出 t.me 手动链接线索。
-                // 单条消息下载失败不能让整个 bot 退出，Err 只告警并保留消息。
-                let outcome = match large_file::download(
+                let ok = process_task(
                     &client,
-                    &config.base,
-                    &meta.file_id,
-                    message_id,
-                    &config.public_group_username,
-                    &config.resolver_sites,
+                    &config,
                     &resolver_health,
-                    &config.proxy_url,
+                    &coordinator,
+                    &task,
                     &save_path,
                     resume,
                 )
-                .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(err) => {
-                        eprintln!("下载流程异常 (file={}, message_id={}): {:#}", meta.name, message_id, err);
-                        large_file::DownloadOutcome::NeedsManual {
-                            url: if config.public_group_username.is_empty() {
-                                None
-                            } else {
-                                Some(format!("https://t.me/{}/{}", config.public_group_username, message_id))
-                            },
-                            reason: err.to_string(),
-                        }
-                    }
-                };
-                match outcome {
-                    large_file::DownloadOutcome::Downloaded(size) => {
-                        println!(
-                            "已下载: {:?} ({} 字节) [chat_id={} message_id={}]",
-                            save_path, size, chat_id, message_id
-                        );
-                        // 下载成功才转 done 并释放锁；失败在下面 mark_failed 回滚。
-                        coordinator.mark_done(&meta.file_unique_id);
-                    }
-                    large_file::DownloadOutcome::NeedsManual { url, reason } => {
-                        eprintln!("下载失败 (file={}, message_id={}): {}", meta.name, message_id, reason);
-                        match url {
-                            Some(link) => eprintln!("  → 大文件请手动下载: {}", link),
-                            None => eprintln!("  → 未配置公开群 username，无法生成手动下载链接"),
-                        }
-                        // 失败回滚状态、释放锁，下次可重试/续传。
-                        coordinator.mark_failed(&meta.file_unique_id);
-                        // 需手动下载：保留消息，不删。
-                        keep_for_manual = true;
-                    }
+                .await;
+                if !ok {
+                    // 需手动下载：保留消息，不删。
+                    keep_for_manual = true;
                 }
             }
 
@@ -197,6 +204,66 @@ async fn main() -> Result<()> {
                     eprintln!("删除消息失败 (message_id={}): {}", message_id, err);
                 }
             }
+        }
+    }
+}
+
+// 处理一个已占用下载权的任务：下载 → 更新状态 → 返回是否成功。
+// 需求：主循环与启动恢复共用同一逻辑，避免两处实现漂移。
+// 思路：下载统一走适配层；成功 mark_done、失败 mark_failed；Err 只告警不让 bot 退出。
+async fn process_task(
+    client: &reqwest::Client,
+    config: &Config,
+    health: &large_file::ResolverHealth,
+    coordinator: &dedup::DownloadCoordinator,
+    task: &dedup::PendingTask,
+    save_path: &std::path::Path,
+    resume: bool,
+) -> bool {
+    let outcome = match large_file::download(
+        client,
+        &config.base,
+        &task.file_id,
+        task.message_id,
+        &config.public_group_username,
+        &config.resolver_sites,
+        health,
+        &config.proxy_url,
+        save_path,
+        resume,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            eprintln!("下载流程异常 (file={}, message_id={}): {:#}", task.name, task.message_id, err);
+            large_file::DownloadOutcome::NeedsManual {
+                url: if config.public_group_username.is_empty() {
+                    None
+                } else {
+                    Some(format!("https://t.me/{}/{}", config.public_group_username, task.message_id))
+                },
+                reason: err.to_string(),
+            }
+        }
+    };
+    match outcome {
+        large_file::DownloadOutcome::Downloaded(size) => {
+            println!(
+                "已下载: {:?} ({} 字节) [message_id={}]",
+                save_path, size, task.message_id
+            );
+            coordinator.mark_done(&task.file_unique_id);
+            true
+        }
+        large_file::DownloadOutcome::NeedsManual { url, reason } => {
+            eprintln!("下载失败 (file={}, message_id={}): {}", task.name, task.message_id, reason);
+            match url {
+                Some(link) => eprintln!("  → 大文件请手动下载: {}", link),
+                None => eprintln!("  → 未配置公开群 username，无法生成手动下载链接"),
+            }
+            coordinator.mark_failed(&task.file_unique_id);
+            false
         }
     }
 }

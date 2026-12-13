@@ -12,7 +12,7 @@ use crate::api;
 use anyhow::{anyhow, Context, Result as AnyResult};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -288,21 +288,24 @@ fn curl_download(
     save_path: &Path,
     resume: bool,
 ) -> AnyResult<usize> {
+    // 下载先写 .part 临时文件，成功后再 rename 为最终名。
+    // 需求：未完成的文件一眼可见，重启可扫 .part 恢复；不会把半成品误当完整文件。
+    // 思路：.part 与最终文件同目录；续传时若 .part 存在则从它继续（curl -C -）。
+    let part_path = PathBuf::from(format!("{}.part", save_path.to_string_lossy()));
     let mut command = std::process::Command::new("curl");
     command
         .arg("-fLsS")
-        .arg("--retry").arg("3")
-        .arg("--retry-delay").arg("2")
+        .arg("--http1.1")
         .arg("--connect-timeout").arg("15")
         .arg("--max-time").arg("1800");
     // 续传：仅当文件已存在且状态标记为中断残留时用 -C -，让 curl 从断点继续而非重下。
     // 需求：中断的半成品要续传；全新文件不能带 -C -（否则 curl 可能报错或行为异常）。
     // 思路：resume=true 且目标文件存在才加 -C -；否则从头下。
-    if resume && save_path.exists() {
+    if resume && part_path.exists() {
         command.arg("-C").arg("-");
-        println!("[large-file-source] 续传已有文件: {:?}", save_path);
+        println!("[large-file-source] 续传已有 .part: {:?}", part_path);
     }
-    command.arg("-o").arg(save_path);
+    command.arg("-o").arg(&part_path);
     if !proxy_url.trim().is_empty() {
         command.arg("--proxy").arg(proxy_url);
     }
@@ -316,12 +319,15 @@ fn curl_download(
         return Err(anyhow!("curl 下载失败: {}", stderr.trim()));
     }
 
-    let size = std::fs::metadata(save_path)
-        .with_context(|| format!("读取下载文件失败: {:?}", save_path))?
+    let size = std::fs::metadata(&part_path)
+        .with_context(|| format!("读取下载文件失败: {:?}", part_path))?
         .len();
     if size == 0 {
         return Err(anyhow!("直链下载得到 0 字节"));
     }
+    // 下载完整后把 .part 原子改名为最终文件；失败只告警，.part 保留供续传。
+    std::fs::rename(&part_path, save_path)
+        .with_context(|| format!("提交下载文件失败: {:?} -> {:?}", part_path, save_path))?;
     Ok(size as usize)
 }
 

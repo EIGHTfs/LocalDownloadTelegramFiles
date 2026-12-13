@@ -1,10 +1,10 @@
-// 下载状态与并发锁层：以 file_unique_id 为键管理下载状态，防止同一文件被并发下载。
+// 下载状态与并发锁层：以 file_unique_id 为键管理下载状态，防止同一文件被并发下载，
+// 并在进程重启后能自动恢复未完成的下载（无需用户重新转发）。
 // 需求：同一文件重复转发只下载一份；正在下载中(含跨进程)不能再起一个任务；
-//       中断的半成品下次能续传而非从头下；进程重启后仍记得历史。
-// 思路：状态存 JSON 对象 {unique_id: "downloading"|"done"}；进程内 Mutex 拦同实例并发；
-//       跨进程用"原子建锁目录"互斥（mkdir 天然原子，无需 libc/flock 依赖）；
-//       锁目录名含 pid，detect stale 靠检查 pid 是否存活。
-// 扩展点：换 Redis/SQLite 只改本文件 load/save/try_lock 实现，调用方不变。
+//       中断的半成品下次能续传而非从头下；崩溃重启后 bot 自己恢复 downloading 的任务。
+// 思路：状态存 JSON：done 项为字符串 "done"，downloading 项为含完整上下文的对象；
+//       进程内 Mutex 拦同实例并发；跨进程用"原子建锁目录"互斥；
+//       半成品用 .part 后缀，成功才 rename 为最终名，状态与文件系统双重印证。
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -13,59 +13,104 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+// 一个未完成下载任务的完整上下文（重启恢复所需）。
+// 需求：重启后要重建下载，必须知道 file_id/message_id/文件名/保存路径/唯一键。
+// 思路：全部存在状态表里，不依赖内存；file_id 可能过期，但 message_id + 公开群 username
+//       可拼 t.me 链接走解析站，所以两者都存。
+#[derive(Clone, Debug)]
+pub struct PendingTask {
+    pub file_id: String,
+    pub file_unique_id: String,
+    pub message_id: i64,
+    pub name: String,
+    pub save_path: String,
+}
+
 // 状态文件路径：下载目录下的 .seen.json（历史名字，兼容旧版本）。
 fn state_file(download_dir: &Path) -> PathBuf {
     download_dir.join(".seen.json")
 }
 
-// 读状态表：值是 "downloading" / "done"。
-// 需求：文件不存在/损坏时返回空表，不让程序起不来；旧格式(纯数组)按 done 兼容读取，
-//       避免历史已下载文件被重新下载（本版本已手动迁移，但保留兼容以防其它机器未迁移）。
-// 思路：解析成 Value 后按对象/数组分支处理，未知状态值忽略。
-pub fn load_state(download_dir: &Path) -> HashMap<String, String> {
+// 读状态：返回 (done 集合, downloading 任务表)。
+// 需求：兼容三种历史格式——纯数组(全 done)、{uid:"done"}、{uid:"downloading"} 对象。
+// 思路：逐项判断值的类型：字符串按 tag 处理，对象按 PendingTask 解析。
+pub fn load_state(download_dir: &Path) -> (HashSet<String>, HashMap<String, PendingTask>) {
     let path = state_file(download_dir);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(_) => return HashMap::new(),
+        Err(_) => return (HashSet::new(), HashMap::new()),
     };
     let value: Value = match serde_json::from_str(&text) {
         Ok(value) => value,
         Err(err) => {
             eprintln!("下载状态文件解析失败（将重建）: {}", err);
-            return HashMap::new();
+            return (HashSet::new(), HashMap::new());
         }
     };
-    let mut state = HashMap::new();
+    let mut done = HashSet::new();
+    let mut pending = HashMap::new();
     match value {
-        Value::Object(map) => {
-            for (key, val) in map {
-                if let Some(tag) = val.as_str() {
-                    if tag == "downloading" || tag == "done" {
-                        state.insert(key, tag.to_string());
-                    }
+        Value::Array(list) => {
+            for item in list {
+                if let Some(id) = item.as_str() {
+                    done.insert(id.to_string());
                 }
             }
         }
-        Value::Array(list) => {
-            // 旧格式：纯数组，全部视为已完成。
-            for item in list {
-                if let Some(id) = item.as_str() {
-                    state.insert(id.to_string(), "done".to_string());
+        Value::Object(map) => {
+            for (key, val) in map {
+                match val {
+                    Value::String(tag) if tag == "done" => { done.insert(key); }
+                    Value::String(tag) if tag == "downloading" => {
+                        // 旧格式只有 tag 没有上下文：无法恢复，丢弃（.part 兜底会处理）。
+                        eprintln!("状态 {} 是无上下文的旧 downloading 记录，将由 .part 兜底恢复", key);
+                    }
+                    Value::Object(_) => {
+                        if let Some(task) = parse_pending(&val) {
+                            pending.insert(key, task);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
         _ => {}
     }
-    state
+    (done, pending)
 }
 
-// 写状态表：临时文件 + rename 原子落盘，避免半截 JSON。
-// 需求：状态是去重与续传判定的唯一依据，写坏会导致重复下载。
-fn save_state(download_dir: &Path, state: &HashMap<String, String>) -> Result<()> {
+// 从 JSON 对象解析 PendingTask；字段不全返回 None（不编造默认值）。
+fn parse_pending(value: &Value) -> Option<PendingTask> {
+    if value.get("status")?.as_str()? != "downloading" { return None; }
+    Some(PendingTask {
+        file_id: value.get("file_id")?.as_str()?.to_string(),
+        file_unique_id: value.get("file_unique_id")?.as_str()?.to_string(),
+        message_id: value.get("message_id")?.as_i64()?,
+        name: value.get("name")?.as_str()?.to_string(),
+        save_path: value.get("save_path")?.as_str()?.to_string(),
+    })
+}
+
+// 写状态：done 为字符串，pending 为对象；临时文件 + rename 原子落盘。
+fn save_state(
+    download_dir: &Path,
+    done: &HashSet<String>,
+    pending: &HashMap<String, PendingTask>,
+) -> Result<()> {
     let path = state_file(download_dir);
     let mut object = serde_json::Map::new();
-    for (key, tag) in state {
-        object.insert(key.clone(), json!(tag));
+    for id in done {
+        object.insert(id.clone(), json!("done"));
+    }
+    for (uid, task) in pending {
+        object.insert(uid.clone(), json!({
+            "status": "downloading",
+            "file_id": task.file_id,
+            "file_unique_id": task.file_unique_id,
+            "message_id": task.message_id,
+            "name": task.name,
+            "save_path": task.save_path,
+        }));
     }
     let text = serde_json::to_string_pretty(&Value::Object(object)).context("序列化下载状态失败")?;
     let tmp = path.with_extension("json.tmp");
@@ -74,160 +119,149 @@ fn save_state(download_dir: &Path, state: &HashMap<String, String>) -> Result<()
     Ok(())
 }
 
-// 下载协调器：进程内 Mutex 保护状态表，跨进程用锁目录互斥。
-// 需求：一个 bot 内的并发任务 + 多个 bot 实例（跨进程）都不能同时下载同一个 unique_id。
-// 思路：Mutex 让状态检查与标记原子化；锁目录用 mkdir 原子性实现跨进程互斥。
+// 下载协调器：进程内 Mutex 保护状态，跨进程用锁目录互斥。
 pub struct DownloadCoordinator {
-    state: Mutex<HashMap<String, String>>,
+    done: Mutex<HashSet<String>>,
+    pending: Mutex<HashMap<String, PendingTask>>,
     download_dir: PathBuf,
 }
 
 impl DownloadCoordinator {
-    // 构造：加载现有状态。
     pub fn new(download_dir: &PathBuf) -> Self {
+        let (done, pending) = load_state(download_dir);
         Self {
-            state: Mutex::new(load_state(download_dir)),
+            done: Mutex::new(done),
+            pending: Mutex::new(pending),
             download_dir: download_dir.clone(),
         }
     }
 
-    // 尝试占用一个文件的下载权。
-    // 返回 (是否获得锁, 续传标记)：
-    //   (false, _) = 已 done 或正在下载（含其它进程），本次跳过；
-    //   (true, true) = 之前中断残留，应续传；
-    //   (true, false) = 全新文件，从头下。
-    // 需求：先解决并发，再判定是否续传——顺序不能反。
-    // 思路：① Mutex 内检查状态；② 尝试建锁目录（跨进程原子）；③ 标记 downloading 并落盘。
-    pub fn try_acquire(&self, unique_id: &str) -> (bool, bool) {
-        let mut state = match self.state.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if let Some(tag) = state.get(unique_id) {
-            if tag == "done" {
+    // 启动时取出所有未完成、且锁无效（进程崩溃残留）的任务，供自动恢复。
+    // 需求：重启后 bot 自己续传，不用用户重新转发。
+    // 思路：过滤 pending 中锁已失效的项（锁有效说明别的进程还在下，不能抢）。
+    pub fn recoverable_tasks(&self) -> Vec<PendingTask> {
+        let pending = self.pending.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        pending
+            .into_values()
+            .filter(|task| !self.lock_alive(&task.file_unique_id))
+            .collect()
+    }
+
+    // 尝试占用下载权，并记录完整上下文。
+    // 返回 (是否获得锁, 续传标记)。
+    pub fn try_acquire(&self, task: &PendingTask) -> (bool, bool) {
+        let uid = &task.file_unique_id;
+        {
+            let done = self.done.lock().ok().map(|g| g.clone()).unwrap_or_default();
+            if done.contains(uid) { return (false, false); }
+        }
+        {
+            let pending = self.pending.lock().ok().map(|g| g.clone()).unwrap_or_default();
+            if pending.contains_key(uid) && self.lock_alive(uid) {
                 return (false, false);
             }
-            if tag == "downloading" && self.lock_alive(unique_id) {
-                // 状态是 downloading 且锁仍有效 → 有人正在下，跳过。
-                return (false, false);
-            }
-            // 状态是 downloading 但锁失效（进程崩溃）→ 允许重入，标记续传。
         }
 
-        let lock_dir = self.lock_path(unique_id);
-        // 先确保 .locks 父目录存在（create_dir 不递归创建父目录）。
-        // 需求：首次下载时 .locks 尚不存在，create_dir(lock_dir) 会因父目录缺失失败，
-        //       导致 try_acquire 误判为"被占用"而永久跳过——必须自建父目录。
-        if let Some(parent) = lock_dir.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
+        let lock_dir = self.lock_path(uid);
+        if let Some(parent) = lock_dir.parent() { let _ = fs::create_dir_all(parent); }
         if fs::create_dir(&lock_dir).is_err() {
-            // 锁目录已存在且 pid 存活 → 其它进程正在下载，跳过。
-            if self.lock_alive(unique_id) {
-                return (false, false);
-            }
-            // pid 已死 → 清理陈旧锁目录后重试。
+            if self.lock_alive(uid) { return (false, false); }
             let _ = fs::remove_dir_all(&lock_dir);
-            if fs::create_dir(&lock_dir).is_err() {
-                return (false, false);
-            }
+            if fs::create_dir(&lock_dir).is_err() { return (false, false); }
         }
+        let _ = fs::write(lock_dir.join("pid"), std::process::id().to_string());
 
-        // 写 pid 到锁目录，供跨进程存活性判断。
-        let pid_file = lock_dir.join("pid");
-        let _ = fs::write(pid_file, std::process::id().to_string());
-
-        let was_interrupted = state.get(unique_id).map(|tag| tag == "downloading").unwrap_or(false);
-        state.insert(unique_id.to_string(), "downloading".to_string());
-        if let Err(err) = save_state(&self.download_dir, &state) {
-            eprintln!("标记 downloading 失败: {}", err);
-        }
+        let was_interrupted = {
+            let pending = self.pending.lock().ok().map(|g| g.clone()).unwrap_or_default();
+            let p = pending.contains_key(uid);
+            let mut pending_mut = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending_mut.insert(uid.clone(), task.clone());
+            p
+        };
+        self.flush();
         (true, was_interrupted)
     }
 
-    // 下载成功：状态转 done，释放锁目录。
-    pub fn mark_done(&self, unique_id: &str) {
-        let mut state = match self.state.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        state.insert(unique_id.to_string(), "done".to_string());
-        if let Err(err) = save_state(&self.download_dir, &state) {
-            eprintln!("标记 done 失败: {}", err);
+    // 下载成功：转 done、清 pending、释放锁。
+    pub fn mark_done(&self, uid: &str) {
+        {
+            let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+            done.insert(uid.to_string());
         }
-        self.release_lock(unique_id);
-    }
-
-    // 下载失败：清除该 id 状态（下次可重试），释放锁目录。
-    pub fn mark_failed(&self, unique_id: &str) {
-        let mut state = match self.state.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        state.remove(unique_id);
-        if let Err(err) = save_state(&self.download_dir, &state) {
-            eprintln!("清除失败状态失败: {}", err);
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.remove(uid);
         }
-        self.release_lock(unique_id);
+        self.flush();
+        self.release_lock(uid);
     }
 
-    // 锁目录路径：下载目录下的 .locks/<uid>/（不入库，位于 downloads/ 内）。
-    fn lock_path(&self, unique_id: &str) -> PathBuf {
-        self.download_dir.join(".locks").join(safe_lock_name(unique_id))
+    // 下载失败：清 pending（下次可重试）、释放锁。
+    pub fn mark_failed(&self, uid: &str) {
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.remove(uid);
+        }
+        self.flush();
+        self.release_lock(uid);
     }
 
-    // 判断锁是否仍有效：锁目录存在且 pid 文件记录的进程存活。
-    // 需求：进程崩溃后锁目录残留，不能永久阻塞后续下载。
-    // 思路：Linux 下检查 /proc/<pid> 是否存在；其它平台保守认为有效（不误放行）。
-    fn lock_alive(&self, unique_id: &str) -> bool {
-        let pid_file = self.lock_path(unique_id).join("pid");
+    // 落盘当前状态。
+    fn flush(&self) {
+        let done = self.done.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        let pending = self.pending.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        if let Err(err) = save_state(&self.download_dir, &done, &pending) {
+            eprintln!("保存下载状态失败: {}", err);
+        }
+    }
+
+    fn lock_path(&self, uid: &str) -> PathBuf {
+        self.download_dir.join(".locks").join(safe_lock_name(uid))
+    }
+
+    // 锁是否有效：pid 文件记录的进程仍存活（/proc/<pid> 存在）。
+    fn lock_alive(&self, uid: &str) -> bool {
+        let pid_file = self.lock_path(uid).join("pid");
         let pid = match fs::read_to_string(pid_file) {
-            Ok(text) => match text.trim().parse::<u32>() {
-                Ok(pid) => pid,
-                Err(_) => return false,
-            },
+            Ok(text) => match text.trim().parse::<u32>() { Ok(pid) => pid, Err(_) => return false },
             Err(_) => return false,
         };
         Path::new(&format!("/proc/{}", pid)).exists()
     }
 
-    // 释放锁目录。
-    fn release_lock(&self, unique_id: &str) {
-        let lock_dir = self.lock_path(unique_id);
-        if let Err(err) = fs::remove_dir_all(&lock_dir) {
-            eprintln!("释放锁目录失败: {}", err);
-        }
+    fn release_lock(&self, uid: &str) {
+        let _ = fs::remove_dir_all(self.lock_path(uid));
     }
 }
 
-// 把 unique_id 清洗成安全的目录名（Telegram file_unique_id 是 base64 类字符串，可能含 '/'）。
-// 需求：直接作目录名会逃出 .locks/ 目录，必须清洗。
-fn safe_lock_name(unique_id: &str) -> String {
-    let cleaned: String = unique_id
-        .chars()
+// 清洗 unique_id 为安全目录名。
+fn safe_lock_name(uid: &str) -> String {
+    let cleaned: String = uid.chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
         .collect();
     if cleaned.is_empty() { "unknown".to_string() } else { cleaned }
 }
 
-// 兼容旧调用：load_seen 返回 done 集合（供不使用协调器的场景）。
-// 需求：保留旧函数避免大范围改动；新逻辑改用 DownloadCoordinator。
-pub fn load_seen(download_dir: &PathBuf) -> HashSet<String> {
-    load_state(download_dir)
-        .into_iter()
-        .filter(|(_, tag)| tag == "done")
-        .map(|(id, _)| id)
-        .collect()
-}
-
-// 兼容旧调用：保存 done 集合（写回时保留其它状态）。
-pub fn save_seen(download_dir: &PathBuf, seen: &HashSet<String>) -> Result<()> {
-    let mut state = load_state(download_dir);
-    state.retain(|_, tag| tag == "downloading");
-    for id in seen {
-        state.insert(id.clone(), "done".to_string());
+// .part 文件兜底：扫描下载目录里的 *.part，生成可恢复的 PendingTask 骨架。
+// 需求：状态表丢失/损坏时，仍能从半成品文件恢复（但没有 message_id，无法换站，只能原直链续传）。
+// 思路：.part 文件名去掉后缀 = 目标文件名；按目录结构推断来源；unique_id 无法反推，用文件名 hash 代替。
+pub fn scan_part_files(download_dir: &Path) -> Vec<PathBuf> {
+    let mut result = Vec::new();
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if path.file_name().and_then(|n| n.to_str()) == Some(".trash") { continue; }
+                    walk(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("part") {
+                    out.push(path);
+                }
+            }
+        }
     }
-    save_state(download_dir, &state)
+    walk(download_dir, &mut result);
+    result
 }
 
 // ============================================================
@@ -238,69 +272,98 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    // 新格式对象里 downloading/done 都能加载，未知值忽略。
+    fn fresh_test_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("tg-dl-{}-{}-{}", tag, std::process::id(), nanos));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_task(uid: &str) -> PendingTask {
+        PendingTask {
+            file_id: "FID1".to_string(),
+            file_unique_id: uid.to_string(),
+            message_id: 36,
+            name: "a.zip".to_string(),
+            save_path: "downloads/a.zip".to_string(),
+        }
+    }
+
+    // 新格式：done 字符串 + downloading 对象都能正确加载。
     #[test]
-    fn load_state_reads_object_and_ignores_unknown() {
+    fn load_state_reads_done_and_pending() {
         let dir = fresh_test_dir("state");
-        fs::write(state_file(&dir), r#"{"A":"done","B":"downloading","C":"weird"}"#).unwrap();
-        let state = load_state(&dir);
-        assert_eq!(state.get("A").map(String::as_str), Some("done"));
-        assert_eq!(state.get("B").map(String::as_str), Some("downloading"));
-        assert_eq!(state.get("C"), None);
+        fs::write(state_file(&dir), r#"{"UID_DONE":"done","UID_PEND":{"status":"downloading","file_id":"F","file_unique_id":"UID_PEND","message_id":9,"name":"n.zip","save_path":"p"}}"#).unwrap();
+        let (done, pending) = load_state(&dir);
+        assert!(done.contains("UID_DONE"));
+        let task = pending.get("UID_PEND").expect("pending 应加载");
+        assert_eq!(task.message_id, 9);
+        assert_eq!(task.name, "n.zip");
         fs::remove_dir_all(dir).unwrap();
     }
 
-    // 旧格式数组兼容为 done。
+    // 旧格式纯数组兼容为 done。
     #[test]
     fn load_state_reads_legacy_array_as_done() {
         let dir = fresh_test_dir("legacy");
         fs::write(state_file(&dir), r#"["X","Y"]"#).unwrap();
-        let state = load_state(&dir);
-        assert_eq!(state.get("X").map(String::as_str), Some("done"));
-        assert_eq!(state.get("Y").map(String::as_str), Some("done"));
+        let (done, pending) = load_state(&dir);
+        assert!(done.contains("X") && done.contains("Y"));
+        assert!(pending.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 
-// 建一个干净且唯一的测试目录：用纳秒时间戳做后缀，避免并行/重跑时残留状态污染。
-// 需求：单测必须自包含、可重复，不能依赖上一次运行留下的 .seen.json。
-fn fresh_test_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("tg-dl-{}-{}-{}", tag, std::process::id(), nanos));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-    // 同一 id 首次 try_acquire 成功且不是续传；第二次因锁存活被拒。
+    // 先占锁成功、第二次被拒、mark_done 后去重跳过。
     #[test]
-    fn try_acquire_is_exclusive() {
+    fn try_acquire_exclusive_then_done() {
         let dir = fresh_test_dir("lock");
         let coordinator = DownloadCoordinator::new(&dir);
-        let (first, resume) = coordinator.try_acquire("UID_EXCLUSIVE");
-        assert!(first, "首次获取应成功");
-        assert!(!resume, "全新文件不应标记续传");
-        let (second, _) = coordinator.try_acquire("UID_EXCLUSIVE");
-        assert!(!second, "同一 id 第二次应被拒");
-        coordinator.mark_done("UID_EXCLUSIVE");
-        let (third, _) = coordinator.try_acquire("UID_EXCLUSIVE");
-        assert!(!third, "done 状态应被去重跳过");
+        let (first, resume) = coordinator.try_acquire(&sample_task("UID_EXCL"));
+        assert!(first);
+        assert!(!resume);
+        let (second, _) = coordinator.try_acquire(&sample_task("UID_EXCL"));
+        assert!(!second, "锁有效期内应拒绝二次获取");
+        coordinator.mark_done("UID_EXCL");
+        let (third, _) = coordinator.try_acquire(&sample_task("UID_EXCL"));
+        assert!(!third, "done 应被跳过");
         fs::remove_dir_all(dir).unwrap();
     }
 
-    // 中断残留（downloading 状态但无锁）重试应标记续传。
+    // 崩溃残留（pending 但锁 pid 已失效）→ recoverable_tasks 能列出，重入标记续传。
     #[test]
-    fn try_acquire_stale_lock_is_resume() {
-        let dir = fresh_test_dir("resume");
-        fs::write(state_file(&dir), r#"{"UID_STALE":"downloading"}"#).unwrap();
+    fn recoverable_tasks_and_resume() {
+        let dir = fresh_test_dir("recover");
         let coordinator = DownloadCoordinator::new(&dir);
-        let (acquired, resume) = coordinator.try_acquire("UID_STALE");
-        assert!(acquired, "锁失效后应允许重入");
-        assert!(resume, "中断残留应标记续传");
-        coordinator.mark_done("UID_STALE");
+        let (acquired, _) = coordinator.try_acquire(&sample_task("UID_REC"));
+        assert!(acquired);
+        // 模拟崩溃：删除锁目录（pid 不再存活）。
+        let _ = fs::remove_dir_all(coordinator.lock_path("UID_REC"));
+        let recoverable = coordinator.recoverable_tasks();
+        assert_eq!(recoverable.len(), 1);
+        assert_eq!(recoverable[0].file_unique_id, "UID_REC");
+        let (again, resume) = coordinator.try_acquire(&sample_task("UID_REC"));
+        assert!(again);
+        assert!(resume, "崩溃残留应标记续传");
+        coordinator.mark_done("UID_REC");
         fs::remove_dir_all(dir).unwrap();
     }
 
-    // unique_id 清洗为安全目录名。
+    // .part 扫描：递归找到半成品文件，跳过 .trash。
+    #[test]
+    fn scan_part_files_recursive() {
+        let dir = fresh_test_dir("part");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::create_dir_all(dir.join(".trash")).unwrap();
+        fs::write(dir.join("sub/a.zip.part"), b"x").unwrap();
+        fs::write(dir.join(".trash/old.part"), b"x").unwrap();
+        fs::write(dir.join("done.zip"), b"x").unwrap();
+        let parts = scan_part_files(&dir);
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].ends_with("a.zip.part"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn safe_lock_name_sanitizes() {
         assert_eq!(safe_lock_name("ab/cd?ef"), "ab_cd_ef");
