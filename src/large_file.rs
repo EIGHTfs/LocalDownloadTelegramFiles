@@ -10,12 +10,46 @@
 
 use crate::api;
 use crate::dedup::DownloadCoordinator;
+use crate::error_policy;
 use anyhow::{anyhow, Context, Result as AnyResult};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+// 解析串行锁：全局同时只允许 1 个解析请求，避免一次性转发几十个文件时同时打解析站导致限流。
+// 需求：大文件不要一次性全去解析，按顺序；Semaphore(1) 让解析排队。
+// 思路：tokio::sync::Semaphore const_new(1) + OnceLock 惰性全局实例，调用处 acquire().await。
+static RESOLVE_SEMAPHORE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+
+fn resolve_semaphore() -> &'static tokio::sync::Semaphore {
+    RESOLVE_SEMAPHORE.get_or_init(|| tokio::sync::Semaphore::const_new(1))
+}
+
+// 上次解析请求的 Unix 毫秒时间戳（0 = 还没解析过）。
+// 需求：两次解析之间至少间隔 resolve_interval_ms，避免触发站点 30s 冷却。
+static LAST_RESOLVE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+// 等待到可以发起下一次解析：距上次解析不足 interval 就 sleep 补足。
+async fn wait_resolve_interval(interval_ms: u64) {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let last = LAST_RESOLVE_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if last != 0 {
+        let elapsed_ms = now_ms.saturating_sub(last);
+        if elapsed_ms < interval_ms {
+            tokio::time::sleep(Duration::from_millis(interval_ms - elapsed_ms)).await;
+        }
+    }
+    let actual_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    LAST_RESOLVE_MS.store(actual_ms, std::sync::atomic::Ordering::Relaxed);
+}
 
 // 解析站请求必须带的浏览器头。
 // 需求：解析站校验 Referer/Origin/X-Requested-With/UA，缺一返回 403。
@@ -24,8 +58,14 @@ const RESOLVER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit
 // 两个解析站的限制（实测公开配置，简洁记录）：
 // telegramdownload.org  : ≤4GB/文件，每日 15 次，同链接 30s 冷却，直链 2h 有效（高优先级）
 // telegramdownloader.net: 点击冷却 30–50s，token 10min，直链 24h（次优先级）
-// 站点报错后临时降权时长：避免持续打一个限流中的站。
-const SITE_PENALTY: Duration = Duration::from_secs(300);
+// 根据错误工厂的动作执行降权；NoPenalty（确定性失败）不降权站点。
+// 需求：错误分类与处理集中在 error_policy，调用方只执行动作。
+fn apply_action(health: &ResolverHealth, base: &str, action: error_policy::Action) {
+    match action {
+        error_policy::Action::Penalize { duration, .. } => health.penalize(base, duration),
+        error_policy::Action::NoPenalty => {}
+    }
+}
 // 直链缓存兜底有效期：站点未给出 expires_in、直链里也没有秒级时间戳时使用。
 // 需求：telegramdownload.org 直链实测 2 小时有效，取 2h 既能减少解析又不至于用到过期链接。
 const DEFAULT_LINK_TTL_SECS: i64 = 2 * 60 * 60;
@@ -58,10 +98,10 @@ pub struct ResolverHealth {
 }
 
 impl ResolverHealth {
-    // 站点失败：降权一段时间。
-    fn penalize(&self, base: &str) {
+    // 站点失败：降权指定时长（由错误工厂决定，限流 15min / 5xx 5min / 断流 1min）。
+    fn penalize(&self, base: &str, duration: Duration) {
         if let Ok(mut map) = self.penalized_until.lock() {
-            map.insert(base.to_string(), Instant::now() + SITE_PENALTY);
+            map.insert(base.to_string(), Instant::now() + duration);
         }
     }
     // 站点是否在惩罚期。
@@ -266,6 +306,7 @@ pub async fn download(
     health: &ResolverHealth,
     coordinator: &DownloadCoordinator,
     proxy_url: &str,
+    resolve_interval_ms: u64,
     save_path: &Path,
     resume: bool,
 ) -> AnyResult<DownloadOutcome> {
@@ -300,33 +341,51 @@ pub async fn download(
                     }
                 }
                 // 尝试次数上限 = 站点数，避免无限循环。
+                // 解析串行：全局 Semaphore(1) 保证同时只有 1 个解析请求在飞，
+                // 一次性转发几十个文件时按顺序解析，避免同时打站导致瞬时限流。
+                // 注意：只在调用解析站时持锁，缓存命中与直链下载不占锁（下载可并行）。
                 for _ in 0..resolver_sites.len() {
                     let Some((priority, base)) = health.pick(resolver_sites) else { break };
-                    match resolve_via_site(client, &base, &telegram_link).await {
-                        Ok(Some(direct)) => {
-                            match curl_download(proxy_url, &direct, save_path, resume) {
-                                Ok(bytes_written) => {
-                                    // 解析成功且下载完成：把直链与过期时刻存进缓存，下次同文件直接复用。
-                                    // 过期时间从直链参数/站点响应提取，取不到按兜底 TTL（2h）。
-                                    let expire_at = extract_expire_at(&direct, None)
-                                        .unwrap_or_else(|| now_unix_secs() + DEFAULT_LINK_TTL_SECS);
-                                    coordinator.save_link(cache_key, direct.clone(), expire_at);
-                                    println!("[large-file-source] channel=resolver site={} priority={}", base, priority);
-                                    return Ok(DownloadOutcome::Downloaded(bytes_written));
-                                }
-                                Err(err) => {
-                                    eprintln!("[large-file-source] 站点 {} 直链下载失败: {:#}", base, err);
-                                    health.penalize(&base);
-                                }
+
+                    let direct = {
+                        let _permit = resolve_semaphore().acquire().await;
+                        // 解析间隔：两次解析请求至少相隔 resolve_interval_ms（站点 30s 冷却）。
+                        // 需求：即使串行，高频请求也会触发限流；持锁内等待保证全局节奏。
+                        wait_resolve_interval(resolve_interval_ms).await;
+                        match resolve_via_site(client, &base, &telegram_link).await {
+                            Ok(Some(direct)) => direct,
+                            Ok(None) => {
+                                let (kind, action) = error_policy::handle("解析站未返回直链");
+                                tracing::warn!(site = %base, kind = %kind, "解析站未返回直链");
+                                apply_action(health, &base, action);
+                                continue;
+                            }
+                            Err(parse_err) => {
+                                let text = format!("{:#}", parse_err);
+                                let (kind, action) = error_policy::handle(&text);
+                                tracing::warn!(site = %base, kind = %kind, error = %text, "解析站解析失败");
+                                apply_action(health, &base, action);
+                                continue;
                             }
                         }
-                        Ok(None) => {
-                            eprintln!("[large-file-source] 站点 {} 未返回直链，降权换站", base);
-                            health.penalize(&base);
+                    }; // permit 释放：后面的下载不占解析锁，可并行
+
+                    match curl_download(proxy_url, &direct, save_path, resume) {
+                        Ok(bytes_written) => {
+                            // 解析成功且下载完成：把直链与过期时刻存进缓存，下次同文件直接复用。
+                            let expire_at = extract_expire_at(&direct, None)
+                                .unwrap_or_else(|| now_unix_secs() + DEFAULT_LINK_TTL_SECS);
+                            coordinator.save_link(cache_key, direct.clone(), expire_at);
+                            println!("[large-file-source] channel=resolver site={} priority={}", base, priority);
+                            return Ok(DownloadOutcome::Downloaded(bytes_written));
                         }
-                        Err(parse_err) => {
-                            eprintln!("[large-file-source] 站点 {} 解析失败: {}，降权换站", base, parse_err);
-                            health.penalize(&base);
+                        Err(err) => {
+                            // 直链下载失败：错误工厂分类（429/5xx/curl18/确定性），
+                            // 按 Action 决定降权时长与是否换站；InvalidLink 不降权（换站无用）。
+                            let text = format!("{:#}", err);
+                            let (kind, action) = error_policy::handle(&text);
+                            tracing::warn!(site = %base, kind = %kind, error = %text, "直链下载失败");
+                            apply_action(health, &base, action);
                         }
                     }
                 }
@@ -473,7 +532,7 @@ mod tests {
         let health = ResolverHealth::default();
         assert_eq!(health.pick(&sites).unwrap().1, "high.example");
         // 把高优先级站降权，应改选低优先级。
-        health.penalize("high.example");
+        health.penalize("high.example", Duration::from_secs(300));
         assert_eq!(health.pick(&sites).unwrap().1, "low.example");
     }
 

@@ -36,6 +36,9 @@ pub struct Config {
     // 需求：多站互为备份；限制少体验好的给高优先级；同级随机分担负载。
     // 思路：解析成 (priority, base) 列表，健康度动态降权在 large_file 层做。
     pub resolver_sites: Vec<(u8, String)>,
+    // 解析间隔（毫秒）：串行解析时两次请求之间的最小间隔。
+    // 需求：站点限制"同一文件 30s 冷却"，且短时间高频易触发限流；默认 30 秒。
+    pub resolve_interval_ms: u64,
 }
 
 impl Config {
@@ -108,6 +111,11 @@ impl Config {
         fs::create_dir_all(&download_dir)
             .with_context(|| format!("无法创建下载目录 {:?}", download_dir))?;
 
+        // 解析间隔：环境变量可覆盖，解析失败时取默认值，不阻断启动。
+        let resolve_interval_ms = env_or("RESOLVE_INTERVAL_MS", "30000")
+            .parse::<u64>()
+            .unwrap_or(30000);
+
         // base 形如 https://api.telegram.org/bot<token>，所有 API 方法都拼在它后面。
         let base = format!("{}/bot{}", api_base.trim_end_matches('/'), token);
 
@@ -117,6 +125,7 @@ impl Config {
             download_dir,
             delete_after,
             proxy_url,
+            resolve_interval_ms,
             client_timeout: Duration::from_secs(40),
             client_connect_timeout: Duration::from_secs(10),
             allowed_chats,

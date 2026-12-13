@@ -70,6 +70,7 @@ async fn process_task(
         health,
         coordinator,
         &config.proxy_url,
+        config.resolve_interval_ms,
         save_path,
         resume,
     )
