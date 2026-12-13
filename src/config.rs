@@ -31,10 +31,11 @@ pub struct Config {
     // 公开群的 username（不含 @）。群设为公开并设用户名后，
     // 大文件（>20MB，Bot API 下不了）可拼 t.me/<username>/<message_id> 链接交给网页下载器手动拉取。
     pub public_group_username: String,
-    // 网页解析站 base 地址（如 https://telegramdownloader.net）。留空 = 不启用自动解析通道。
-    // 需求：大文件 Bot API 下不了，自动把 t.me 链接交给解析站换直链并下载，省去手工贴链接。
-    // 思路：解析站是外部第三方服务，地址必须可配置；默认空避免未经同意就对外发请求。
-    pub resolver_base: String,
+    // 解析站列表，格式 "优先级:URL,优先级:URL"。优先级大者优先；相等则运行时随机选。
+    // 留空 = 不启用自动解析。例：2:https://telegramdownload.org,1:https://telegramdownloader.net
+    // 需求：多站互为备份；限制少体验好的给高优先级；同级随机分担负载。
+    // 思路：解析成 (priority, base) 列表，健康度动态降权在 large_file 层做。
+    pub resolver_sites: Vec<(u8, String)>,
 }
 
 impl Config {
@@ -90,13 +91,19 @@ impl Config {
             .trim_start_matches("https://t.me/")
             .trim_start_matches("t.me/")
             .to_string();
-        // 解析站 base：规范化去掉末尾斜杠，留空则不启用自动解析。
-        // 需求：地址来自配置，不写死；用户可随时换站或关闭。
-        // 思路：只做去尾斜杠，不校验可达性（网络问题留给运行时，启动不该因外部站失败）。
-        let resolver_base = env_or("RESOLVER_BASE", "")
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
+        // 解析站列表：逐项解析 "优先级:URL"，忽略格式错误的项。
+        // 需求：限制少的站优先级高；同级随机；动态健康度在 large_file 层判定。
+        // 思路：只做格式解析与去尾斜杠，不校验可达性（留给运行时健康探测）。
+        let resolver_sites: Vec<(u8, String)> = env_or("RESOLVER_SITES", "")
+            .split(',')
+            .filter_map(|entry| {
+                let entry = entry.trim();
+                let (priority, base) = entry.split_once(':')?;
+                let priority = priority.trim().parse::<u8>().ok()?;
+                let base = base.trim().trim_end_matches('/').to_string();
+                if base.is_empty() { None } else { Some((priority, base)) }
+            })
+            .collect();
 
         fs::create_dir_all(&download_dir)
             .with_context(|| format!("无法创建下载目录 {:?}", download_dir))?;
@@ -116,7 +123,7 @@ impl Config {
             group_by_source,
             dir_template,
             public_group_username,
-            resolver_base,
+            resolver_sites,
         })
     }
 }

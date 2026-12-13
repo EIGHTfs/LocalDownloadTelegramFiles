@@ -114,15 +114,10 @@ bash build.sh test
      → 大文件请手动下载: https://t.me/<群用户名>/29
    ```
    大文件下载失败的消息**不会被删除**，链接一直可用。
-4. 把 `t.me/<群用户名>/<message_id>` 贴到"Telegram 消息链接解析站"，得到形如
-   `https://dl.telegramdownloader.net/dl/...` 的直链（通常有几小时有效期）
-5. 用 curl/aria2 走代理拉直链即可拿到原画质文件：
-   ```bash
-   curl -L -C - -x http://127.0.0.1:7890 -o 文件.zip "<直链>"
-   ```
-
-实测：公开频道的大文件 zip 通过直链完整下载，ZIP 完整性校验通过。
-注意：解析站的网页按钮在部分浏览器里不好用，但拿到的**直链用命令行下载可靠**；直链有有效期，拿到后尽快下。第三方解析站请自行评估隐私风险。
+4. 配置 `RESOLVER_SITES=优先级:URL,优先级:URL`（如 `2:https://telegramdownload.org,1:https://telegramdownloader.net`），
+   bot 自动解析：**高优先级优先、同级随机**；某站报错/限流自动临时降权换站，恢复后回到原优先级。
+   两站限制：telegramdownload.org（≤4GB/每日15次/同链接30s冷却，体验好→高优先级）、
+   telegramdownloader.net（点击冷却30–50s/直链24h，次优先级）。留空则只打印 t.me 链接供手动处理。
 
 不填 `PUBLIC_GROUP_USERNAME` 时，大文件仅打印失败日志，不打印链接。
 

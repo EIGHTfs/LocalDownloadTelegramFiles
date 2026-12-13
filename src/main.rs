@@ -47,6 +47,10 @@ async fn main() -> Result<()> {
     let coordinator = dedup::DownloadCoordinator::new(&config.download_dir);
     println!("下载协调器就绪（状态文件: {:?}）", config.download_dir.join(".seen.json"));
 
+    // 解析站健康度：跨消息共享，某站失败后临时降权、换站，恢复后回到原优先级。
+    // 需求：动态判定体验，不让一个限流中的站持续拖慢下载。
+    let resolver_health = large_file::ResolverHealth::default();
+
     // 长轮询主循环：offset 用"已处理 update_id + 1"推进，保证消息不重不漏。
     // 需求：稳定收消息且失败能自恢复；无消息时长轮询自然挂起，不空转打爆 API。
     let mut offset: i64 = 0;
@@ -141,7 +145,8 @@ async fn main() -> Result<()> {
                     &meta.file_id,
                     message_id,
                     &config.public_group_username,
-                    &config.resolver_base,
+                    &config.resolver_sites,
+                    &resolver_health,
                     &config.proxy_url,
                     &save_path,
                     resume,

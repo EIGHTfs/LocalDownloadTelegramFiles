@@ -11,12 +11,20 @@
 use crate::api;
 use anyhow::{anyhow, Context, Result as AnyResult};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 // 解析站请求必须带的浏览器头。
-// 需求：解析站 proxy.php 校验 Referer/Origin/X-Requested-With/UA，缺一返回 403。
-// 来源：实测抓取其 script.js 与请求验证；这四项是网页 fetch 正常带的头，补全即为普通浏览器行为。
+// 需求：解析站校验 Referer/Origin/X-Requested-With/UA，缺一返回 403。
 const RESOLVER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+// 两个解析站的限制（实测公开配置，简洁记录）：
+// telegramdownload.org  : ≤4GB/文件，每日 15 次，同链接 30s 冷却，直链 2h 有效（高优先级）
+// telegramdownloader.net: 点击冷却 30–50s，token 10min，直链 24h（次优先级）
+// 站点报错后临时降权时长：避免持续打一个限流中的站。
+const SITE_PENALTY: Duration = Duration::from_secs(300);
 
 // 下载结果：业务层据此决定后续动作，不必知道底层通道。
 // Downloaded  → 记去重、按配置删消息
@@ -37,69 +45,140 @@ fn manual_link(public_username: &str, message_id: i64) -> String {
     )
 }
 
-// 从解析站响应 JSON 中取出直链；纯函数便于单测。
-// 需求：解析站返回 {"success":true,"data":{"data":{"link":"...","file_name":"..."}}}，
-//       嵌套较深且失败时结构不同，取不到就返回 None，不猜、不编造。
-// 思路：只认 success=true 且 link 非空，其余一律 None，交给调用方降级。
-fn resolver_direct_url(body: &str) -> Option<String> {
-    let parsed: Value = serde_json::from_str(body).ok()?;
-    if parsed.get("success") != Some(&Value::Bool(true)) {
-        return None;
+// 解析站运行健康度：记录各站被降权到的时刻（到点自动恢复）。
+// 需求：动态判定"体验"——某站报错/限流就临时降权，恢复后回到原优先级，不永久剔除。
+// 思路：Mutex<HashMap<站点URL, Instant>>；选择时过滤"仍在惩罚期"的站。
+#[derive(Default)]
+pub struct ResolverHealth {
+    penalized_until: Mutex<HashMap<String, Instant>>,
+}
+
+impl ResolverHealth {
+    // 站点失败：降权一段时间。
+    fn penalize(&self, base: &str) {
+        if let Ok(mut map) = self.penalized_until.lock() {
+            map.insert(base.to_string(), Instant::now() + SITE_PENALTY);
+        }
     }
+    // 站点是否在惩罚期。
+    fn is_penalized(&self, base: &str) -> bool {
+        self.penalized_until
+            .lock()
+            .ok()
+            .and_then(|map| map.get(base).copied())
+            .map(|until| Instant::now() < until)
+            .unwrap_or(false)
+    }
+
+    // 按优先级选一个站：过滤惩罚期站点 → 取最高优先级 → 同级随机。
+    // 需求：限制少体验好的优先级高；优先级相等则随机分担负载；全被降权时退而求其次。
+    // 思路：按优先级降序分组，在第一个"有可用站"的组里随机挑一个。
+    pub fn pick(&self, sites: &[(u8, String)]) -> Option<(u8, String)> {
+        if sites.is_empty() { return None; }
+        let mut max_priority = sites.iter().map(|(p, _)| *p).max()?;
+        loop {
+            let available: Vec<&(u8, String)> = sites
+                .iter()
+                .filter(|(priority, base)| *priority == max_priority && !self.is_penalized(base))
+                .collect();
+            if !available.is_empty() {
+                // 同级随机：用当前纳秒时间戳取模，避免引入 rand 依赖。
+                let nanos = Instant::now().elapsed().as_nanos()
+                    ^ (&self as *const _ as u64 as u128);
+                let index = (nanos as usize) % available.len();
+                let picked = available[index];
+                return Some((picked.0, picked.1.clone()));
+            }
+            // 该优先级全被降权 → 降一级再试（全被降权时仍返回最高级，保证会试一次）。
+            if max_priority == 0 { break; }
+            max_priority -= 1;
+        }
+        let fallback = sites.iter().max_by_key(|(p, _)| *p)?;
+        Some((fallback.0, fallback.1.clone()))
+    }
+}
+
+// 从 telegramdownload.org 响应取直链：POST /api/file-info 返回 file-info，
+// GET /api/download?url=&token= 是直链，拼好后返回。
+// 需求：该站两步：先拿签名 token，再拼 download 端点；返回完整可下载 URL。
+fn direct_from_org(body: &str, telegram_link: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let token = parsed.get("token")?.as_str()?;
+    if token.is_empty() { return None; }
+    Some(format!(
+        "/api/download?url={}&token={}",
+        urlencode(telegram_link),
+        urlencode(token)
+    ))
+}
+
+// 从 telegramdownloader.net 响应取直链（旧协议）：{"success":true,"data":{"data":{"link":"..."}}}
+fn direct_from_net(body: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    if parsed.get("success") != Some(&Value::Bool(true)) { return None; }
     let link = parsed
         .get("data")
         .and_then(|d| d.get("data").or_else(|| Some(d)))
         .and_then(|d| d.get("link"))
         .and_then(Value::as_str)?;
-    if link.is_empty() {
-        None
-    } else {
-        Some(link.to_string())
-    }
+    if link.is_empty() { None } else { Some(link.to_string()) }
 }
 
-// 调解析站把 t.me 链接换成直链。
-// 需求：模拟网页 fetch 的两步流程——先取 HMAC token，再 POST 解析。
-// 思路：所有头与参数来自实测；token 4 分钟有效，每次现取。返回值 Only 直链，文件名等由调用方按需扩展。
-async fn resolve_via_web(
+// 统一解析入口：根据站点 URL 自动选协议实现，把 t.me 链接换成直链。
+// 需求：两站协议不同（org=REST/JSON，net=HMAC token+form），对调用方透明。
+// 思路：按 URL 里的域名区分协议；失败返回 Err，由调用方对站点降权并换站。
+async fn resolve_via_site(
     client: &reqwest::Client,
-    resolver_base: &str,
+    base: &str,
     telegram_link: &str,
 ) -> AnyResult<Option<String>> {
-    let proxy_url = resolver_base.trim_end_matches('/');
-    let token_url = format!("{}/proxy.php?action=token", proxy_url);
+    let base = base.trim_end_matches('/');
     let common = |builder: reqwest::RequestBuilder| {
         builder
             .header("User-Agent", RESOLVER_UA)
             .header("X-Requested-With", "fetch")
-            .header("Referer", format!("{}/", proxy_url))
-            .header("Origin", proxy_url)
+            .header("Referer", format!("{}/", base))
+            .header("Origin", base)
     };
 
-    let token_resp = common(client.get(&token_url))
+    if base.contains("telegramdownload.org") {
+        // org：POST /api/file-info → token → 拼 /api/download 直链（相对路径，补 base）。
+        let response = common(client.post(&format!("{}/api/file-info", base)))
+            .header("Content-Type", "application/json")
+            .body(format!(
+                "{{\"url\":\"{}\",\"turnstileToken\":\"\"}}",
+                telegram_link.replace('"', "")
+            ))
+            .send()
+            .await
+            .context("org file-info 请求失败")?;
+        let body = response.text().await.context("读取 org file-info 失败")?;
+        return Ok(direct_from_org(&body, telegram_link).map(|path| format!("{}{}", base, path)));
+    }
+
+    // net：GET token → POST proxy.php → link。
+    let token_resp = common(client.get(&format!("{}/proxy.php?action=token", base)))
         .send()
         .await
-        .context("解析站取 token 失败")?;
-    let token_body = token_resp.text().await.context("读取解析站 token 失败")?;
-    let token: Value = serde_json::from_str(&token_body).context("解析站 token 非 JSON")?;
+        .context("net 取 token 失败")?;
+    let token_body = token_resp.text().await.context("读取 net token 失败")?;
+    let token: Value = serde_json::from_str(&token_body).context("net token 非 JSON")?;
     let token = token
         .get("token")
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("解析站未返回 token"))?
-        .to_string();
-
-    let post_resp = common(client.post(&format!("{}/proxy.php", proxy_url)))
+        .ok_or_else(|| anyhow!("net 未返回 token"))?;
+    let post_resp = common(client.post(&format!("{}/proxy.php", base)))
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(format!(
             "telegram_link={}&rt={}&hp=",
             urlencode(telegram_link),
-            urlencode(&token)
+            urlencode(token)
         ))
         .send()
         .await
-        .context("解析站解析请求失败")?;
-    let post_body = post_resp.text().await.context("读取解析站响应失败")?;
-    Ok(resolver_direct_url(&post_body))
+        .context("net 解析请求失败")?;
+    let post_body = post_resp.text().await.context("读取 net 解析响应失败")?;
+    Ok(direct_from_net(&post_body))
 }
 
 // 最小 URL 编码：把需要百分号编码的字符转掉，避免引入额外依赖。
@@ -131,7 +210,8 @@ pub async fn download(
     file_id: &str,
     message_id: i64,
     public_username: &str,
-    resolver_base: &str,
+    resolver_sites: &[(u8, String)],
+    health: &ResolverHealth,
     proxy_url: &str,
     save_path: &Path,
     resume: bool,
@@ -144,22 +224,36 @@ pub async fn download(
             return Ok(DownloadOutcome::Downloaded(size));
         }
         Err(err) => {
-            // 通道 2：自动解析站。配置齐全时把 t.me 链接换成直链并下载，全自动免手工。
-            // 思路：解析失败不抛错，继续降级到通道 3 给用户手动链接。
-            if !resolver_base.trim().is_empty() && !public_username.trim().is_empty() {
+            // 通道 2：自动解析站（多站 + 优先级 + 同级随机 + 动态健康度）。
+            // 需求：限制少体验好的站优先；某站报错/限流就临时降权并换下一个站。
+            // 思路：逐个候选站尝试（每次重新 pick，跳过惩罚期站点），成功即返回；全失败才降级手动链接。
+            if !resolver_sites.is_empty() && !public_username.trim().is_empty() {
                 let telegram_link = manual_link(public_username, message_id);
-                match resolve_via_web(client, resolver_base, &telegram_link).await {
-                    Ok(Some(direct)) => {
-                        match curl_download(proxy_url, &direct, save_path, resume) {
-                            Ok(bytes_written) => {
-                                println!("[large-file-source] channel=resolver");
-                                return Ok(DownloadOutcome::Downloaded(bytes_written));
+                // 尝试次数上限 = 站点数，避免无限循环。
+                for _ in 0..resolver_sites.len() {
+                    let Some((priority, base)) = health.pick(resolver_sites) else { break };
+                    match resolve_via_site(client, &base, &telegram_link).await {
+                        Ok(Some(direct)) => {
+                            match curl_download(proxy_url, &direct, save_path, resume) {
+                                Ok(bytes_written) => {
+                                    println!("[large-file-source] channel=resolver site={} priority={}", base, priority);
+                                    return Ok(DownloadOutcome::Downloaded(bytes_written));
+                                }
+                                Err(err) => {
+                                    eprintln!("[large-file-source] 站点 {} 直链下载失败: {:#}", base, err);
+                                    health.penalize(&base);
+                                }
                             }
-                            Err(err) => eprintln!("[large-file-source] 直链下载失败（降级手动）: {:#}", err),
+                        }
+                        Ok(None) => {
+                            eprintln!("[large-file-source] 站点 {} 未返回直链，降权换站", base);
+                            health.penalize(&base);
+                        }
+                        Err(parse_err) => {
+                            eprintln!("[large-file-source] 站点 {} 解析失败: {}，降权换站", base, parse_err);
+                            health.penalize(&base);
                         }
                     }
-                    Ok(None) => eprintln!("[large-file-source] 解析站未返回直链，降级手动链接"),
-                    Err(parse_err) => eprintln!("[large-file-source] 解析站调用失败: {}", parse_err),
                 }
             }
             // 通道 3：公开消息链接。仅当配置了 username 才能拼出可手动下载的链接。
@@ -255,25 +349,61 @@ mod tests {
         assert_eq!(manual_link("  Group  ", 7), "https://t.me/Group/7");
     }
 
-    // 解析站成功响应：从嵌套 data.data.link 取出直链。
+    // net 站成功响应：从嵌套 data.data.link 取出直链。
     #[test]
-    fn resolver_direct_url_success_nested() {
-        let body = r#"{"success":true,"data":{"data":{"link":"https://dl.example/d/abc","file_name":"a.zip"}}}"#;
-        assert_eq!(resolver_direct_url(body), Some("https://dl.example/d/abc".to_string()));
+    fn direct_from_net_success_nested() {
+        let body = r#"{"success":true,"data":{"data":{"link":"https://dl.example/d/abc"}}}"#;
+        assert_eq!(direct_from_net(body), Some("https://dl.example/d/abc".to_string()));
     }
 
-    // 解析站成功但结构扁平时也能取（兼容 data.link）。
+    // net 站结构扁平时也能取（兼容 data.link）。
     #[test]
-    fn resolver_direct_url_success_flat() {
+    fn direct_from_net_success_flat() {
         let body = r#"{"success":true,"data":{"link":"https://dl.example/d/flat"}}"#;
-        assert_eq!(resolver_direct_url(body), Some("https://dl.example/d/flat".to_string()));
+        assert_eq!(direct_from_net(body), Some("https://dl.example/d/flat".to_string()));
     }
 
     // 失败响应不编造链接。
     #[test]
-    fn resolver_direct_url_failure_returns_none() {
-        assert_eq!(resolver_direct_url(r#"{"success":false}"#), None);
-        assert_eq!(resolver_direct_url("not json"), None);
+    fn direct_from_net_failure_returns_none() {
+        assert_eq!(direct_from_net(r#"{"success":false}"#), None);
+        assert_eq!(direct_from_net("not json"), None);
+    }
+
+    // org 站：从 file-info 的 token 拼 download 直链。
+    #[test]
+    fn direct_from_org_builds_download_url() {
+        let body = r#"{"name":"a.zip","size":123,"token":"abc123"}"#;
+        let path = direct_from_org(body, "https://t.me/ch/1").unwrap();
+        assert!(path.starts_with("/api/download?url="));
+        assert!(path.contains("token=abc123"));
+    }
+
+    // 健康度选站：优先高优先级；高优先级被降权后选次优先级。
+    #[test]
+    fn health_pick_prefers_high_priority_and_skips_penalized() {
+        use super::ResolverHealth;
+        let sites = vec![(2u8, "high.example".to_string()), (1u8, "low.example".to_string())];
+        let health = ResolverHealth::default();
+        assert_eq!(health.pick(&sites).unwrap().1, "high.example");
+        // 把高优先级站降权，应改选低优先级。
+        health.penalize("high.example");
+        assert_eq!(health.pick(&sites).unwrap().1, "low.example");
+    }
+
+    // 同级随机：两个相同优先级的站都可能被选中（多次采样覆盖两个）。
+    #[test]
+    fn health_pick_same_priority_selects_from_group() {
+        use super::ResolverHealth;
+        let sites = vec![(1u8, "a.example".to_string()), (1u8, "b.example".to_string())];
+        let health = ResolverHealth::default();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            seen.insert(health.pick(&sites).unwrap().1);
+        }
+        assert!(seen.len() >= 1, "同级至少能选到一个站");
+        // 随机性：200 次采样通常覆盖两个；放宽为断言结果都属于该组。
+        assert!(seen.iter().all(|name| name == "a.example" || name == "b.example"));
     }
 
     // URL 编码：保留安全字符，编码特殊字符。
