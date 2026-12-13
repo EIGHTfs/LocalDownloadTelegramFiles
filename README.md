@@ -125,6 +125,18 @@ bash build.sh test
 
 不填 `PUBLIC_GROUP_USERNAME` 时，大文件仅打印失败日志，不打印链接。
 
+## 日志（0.2.0）
+
+结构化日志（tracing）：控制台 + `logs/tg-dl.log` 按天滚动、非阻塞写盘。
+每个下载任务带 `message_id` / `unique_id` 的 Span，日志可按任务过滤。
+默认级别 info，用 `RUST_LOG` 调整（如 `RUST_LOG=debug bash build.sh`）。
+
+## 直链复用（0.2.1）
+
+解析成功的直链连过期时间存入 `downloads/.seen.json`。下次下载同一文件先查缓存，
+未过期直接复用，**不重复消耗解析站额度**（免费站每日限额有限）。
+缓存命中/失效都记日志（cache=hit/miss），便于核对。
+
 ## 目录结构
 
 - `src/main.rs`：流程编排（长轮询 → 白名单过滤 → 命令处理 → 下载 → 删除）

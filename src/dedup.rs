@@ -31,24 +31,51 @@ fn state_file(download_dir: &Path) -> PathBuf {
     download_dir.join(".seen.json")
 }
 
+// 已解析直链的缓存项：url 为可直接交给 curl 的下载链接，expire_at 为 Unix 秒过期时刻。
+// 需求：解析站（telegramdownload.org）每日解析次数有限，已解析过的直链在有效期内应直接复用，
+//       避免重复解析耗光额度。缓存随状态表 .seen.json 一起持久化，进程重启后依然可用。
+// 思路：expire_at 用 Unix 秒（SystemTime），与具体时区无关；读取时用当前时间判断是否过期。
+#[derive(Clone, Debug)]
+pub struct CachedLink {
+    pub url: String,
+    pub expire_at: i64,
+}
+
+// 当前 Unix 秒。缓存过期判断统一走这里，便于测试时对照（生产用真实时间）。
+fn now_unix_secs() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+// JSON 状态表中缓存项的键名：一个 uid 对应一条 {url, expire_at} 记录。
+// 需求：与 done 字符串、downloading 对象共存于同一个 .seen.json 对象，互不干扰。
+// 思路：用独立键前缀表达"这是一条缓存记录"，load_state / save_state 按 status 字段区分类型。
+const CACHE_STATUS: &str = "direct_link";
+
 // 读状态：返回 (done 集合, downloading 任务表)。
 // 需求：兼容三种历史格式——纯数组(全 done)、{uid:"done"}、{uid:"downloading"} 对象。
 // 思路：逐项判断值的类型：字符串按 tag 处理，对象按 PendingTask 解析。
-pub fn load_state(download_dir: &Path) -> (HashSet<String>, HashMap<String, PendingTask>) {
+pub fn load_state(
+    download_dir: &Path,
+) -> (HashSet<String>, HashMap<String, PendingTask>, HashMap<String, CachedLink>) {
     let path = state_file(download_dir);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(_) => return (HashSet::new(), HashMap::new()),
+        Err(_) => return (HashSet::new(), HashMap::new(), HashMap::new()),
     };
     let value: Value = match serde_json::from_str(&text) {
         Ok(value) => value,
         Err(err) => {
             eprintln!("下载状态文件解析失败（将重建）: {}", err);
-            return (HashSet::new(), HashMap::new());
+            return (HashSet::new(), HashMap::new(), HashMap::new());
         }
     };
     let mut done = HashSet::new();
     let mut pending = HashMap::new();
+    let mut links = HashMap::new();
     match value {
         Value::Array(list) => {
             for item in list {
@@ -65,6 +92,14 @@ pub fn load_state(download_dir: &Path) -> (HashSet<String>, HashMap<String, Pend
                         // 旧格式只有 tag 没有上下文：无法恢复，丢弃（.part 兜底会处理）。
                         eprintln!("状态 {} 是无上下文的旧 downloading 记录，将由 .part 兜底恢复", key);
                     }
+                    Value::Object(ref obj) if obj.get("status").and_then(Value::as_str) == Some(CACHE_STATUS) => {
+                        // 直链缓存项：过期项直接忽略，有效项加载进内存并按 uid 索引。
+                        if let Some(link) = parse_cached_link(&val) {
+                            if link.expire_at > now_unix_secs() {
+                                links.insert(key, link);
+                            }
+                        }
+                    }
                     Value::Object(_) => {
                         if let Some(task) = parse_pending(&val) {
                             pending.insert(key, task);
@@ -76,7 +111,7 @@ pub fn load_state(download_dir: &Path) -> (HashSet<String>, HashMap<String, Pend
         }
         _ => {}
     }
-    (done, pending)
+    (done, pending, links)
 }
 
 // 从 JSON 对象解析 PendingTask；字段不全返回 None（不编造默认值）。
@@ -91,11 +126,22 @@ fn parse_pending(value: &Value) -> Option<PendingTask> {
     })
 }
 
+// 从 JSON 对象解析 CachedLink：status 必须是 direct_link，url/expire_at 字段必须齐全。
+// 需求：不因单条缓存损坏影响其它状态；字段缺失/类型错误时返回 None，调用方跳过即可。
+fn parse_cached_link(value: &Value) -> Option<CachedLink> {
+    if value.get("status")?.as_str()? != CACHE_STATUS { return None; }
+    Some(CachedLink {
+        url: value.get("url")?.as_str()?.to_string(),
+        expire_at: value.get("expire_at")?.as_i64()?,
+    })
+}
+
 // 写状态：done 为字符串，pending 为对象；临时文件 + rename 原子落盘。
 fn save_state(
     download_dir: &Path,
     done: &HashSet<String>,
     pending: &HashMap<String, PendingTask>,
+    links: &HashMap<String, CachedLink>,
 ) -> Result<()> {
     let path = state_file(download_dir);
     let mut object = serde_json::Map::new();
@@ -112,6 +158,16 @@ fn save_state(
             "save_path": task.save_path,
         }));
     }
+    // 直链缓存与 done/pending 共存；只写未过期项，过期项在落盘时顺手清理。
+    let now = now_unix_secs();
+    for (uid, link) in links {
+        if link.expire_at <= now { continue; }
+        object.insert(uid.clone(), json!({
+            "status": CACHE_STATUS,
+            "url": link.url,
+            "expire_at": link.expire_at,
+        }));
+    }
     let text = serde_json::to_string_pretty(&Value::Object(object)).context("序列化下载状态失败")?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, text).with_context(|| format!("写状态临时文件失败: {:?}", tmp))?;
@@ -123,17 +179,57 @@ fn save_state(
 pub struct DownloadCoordinator {
     done: Mutex<HashSet<String>>,
     pending: Mutex<HashMap<String, PendingTask>>,
+    links: Mutex<HashMap<String, CachedLink>>,
     download_dir: PathBuf,
 }
 
 impl DownloadCoordinator {
     pub fn new(download_dir: &PathBuf) -> Self {
-        let (done, pending) = load_state(download_dir);
+        let (done, pending, links) = load_state(download_dir);
         Self {
             done: Mutex::new(done),
             pending: Mutex::new(pending),
+            links: Mutex::new(links),
             download_dir: download_dir.clone(),
         }
+    }
+
+    // 判断某 id 是否已完成（供删消息决策使用）。
+    pub fn is_done(&self, uid: &str) -> bool {
+        self.done.lock()
+            .ok()
+            .map(|done| done.contains(uid))
+            .unwrap_or(false)
+    }
+
+    // 取未过期的缓存直链：命中（存在且 expire_at > 当前 Unix 秒）才返回 Some。
+    // 需求：过期缓存等于没有，调用方应重新解析；判断基于 SystemTime Unix 秒，跨时区一致。
+    // 思路：过期项在读取时顺手从内存清除（惰性清理），不立即触发落盘（下次 flush 时统一写回）。
+    pub fn get_cached_link(&self, unique_id: &str) -> Option<CachedLink> {
+        let mut links = self.links.lock().ok()?;
+        let now = now_unix_secs();
+        match links.get(unique_id) {
+            Some(link) if link.expire_at > now => Some(link.clone()),
+            Some(_) => {
+                links.remove(unique_id);
+                None
+            }
+            None => None,
+        }
+    }
+
+    // 保存解析成功的直链到缓存并落盘，供后续同一文件复用。
+    // 需求：解析次数有限，新直链必须持久化，进程重启后仍可复用；与 done/pending 状态共存兼容。
+    // 思路：写入内存后调用 flush 原子写回 .seen.json；过期项不会写入（save_state 会过滤）。
+    pub fn save_link(&self, unique_id: &str, url: String, expire_at: i64) {
+        {
+            let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+            links.insert(
+                unique_id.to_string(),
+                CachedLink { url, expire_at },
+            );
+        }
+        self.flush();
     }
 
     // 启动时取出所有未完成、且锁无效（进程崩溃残留）的任务，供自动恢复。
@@ -210,7 +306,8 @@ impl DownloadCoordinator {
     fn flush(&self) {
         let done = self.done.lock().ok().map(|g| g.clone()).unwrap_or_default();
         let pending = self.pending.lock().ok().map(|g| g.clone()).unwrap_or_default();
-        if let Err(err) = save_state(&self.download_dir, &done, &pending) {
+        let links = self.links.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        if let Err(err) = save_state(&self.download_dir, &done, &pending, &links) {
             eprintln!("保存下载状态失败: {}", err);
         }
     }
@@ -295,11 +392,12 @@ mod tests {
     fn load_state_reads_done_and_pending() {
         let dir = fresh_test_dir("state");
         fs::write(state_file(&dir), r#"{"UID_DONE":"done","UID_PEND":{"status":"downloading","file_id":"F","file_unique_id":"UID_PEND","message_id":9,"name":"n.zip","save_path":"p"}}"#).unwrap();
-        let (done, pending) = load_state(&dir);
+        let (done, pending, links) = load_state(&dir);
         assert!(done.contains("UID_DONE"));
         let task = pending.get("UID_PEND").expect("pending 应加载");
         assert_eq!(task.message_id, 9);
         assert_eq!(task.name, "n.zip");
+        assert!(links.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -308,9 +406,55 @@ mod tests {
     fn load_state_reads_legacy_array_as_done() {
         let dir = fresh_test_dir("legacy");
         fs::write(state_file(&dir), r#"["X","Y"]"#).unwrap();
-        let (done, pending) = load_state(&dir);
+        let (done, pending, links) = load_state(&dir);
         assert!(done.contains("X") && done.contains("Y"));
         assert!(pending.is_empty());
+        assert!(links.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // 直链缓存：有效期内的项能读回；过期项加载时被忽略。
+    #[test]
+    fn load_state_reads_cached_link_and_skips_expired() {
+        let dir = fresh_test_dir("cache_load");
+        let future = now_unix_secs() + 3600;
+        let past = now_unix_secs() - 10;
+        fs::write(
+            state_file(&dir),
+            format!(
+                r#"{{"UID_LIVE":{{"status":"direct_link","url":"http://live","expire_at":{}}},"UID_OLD":{{"status":"direct_link","url":"http://old","expire_at":{}}}}}"#,
+                future, past
+            ),
+        )
+        .unwrap();
+        let (done, pending, links) = load_state(&dir);
+        assert!(done.is_empty() && pending.is_empty());
+        assert_eq!(links.get("UID_LIVE").expect("未过期缓存应加载").url, "http://live");
+        assert!(!links.contains_key("UID_OLD"), "过期缓存加载时应忽略");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // save_link 落盘后能被新 coordinator 读回；过期项不会被持久化。
+    #[test]
+    fn save_link_persists_and_get_cached_link_checks_expiry() {
+        let dir = fresh_test_dir("cache_save");
+        let coordinator = DownloadCoordinator::new(&dir);
+        let future = now_unix_secs() + 3600;
+        coordinator.save_link("UID_CACHE", "http://direct/file".to_string(), future);
+        let hit = coordinator.get_cached_link("UID_CACHE").expect("未过期缓存应命中");
+        assert_eq!(hit.url, "http://direct/file");
+        assert_eq!(hit.expire_at, future);
+        // 新实例从 .seen.json 重建，仍可读回同一条缓存（持久化验证）。
+        let reloaded = DownloadCoordinator::new(&dir);
+        assert_eq!(
+            reloaded.get_cached_link("UID_CACHE").expect("重启后缓存应仍有效").url,
+            "http://direct/file"
+        );
+        // 过期项：保存后 get 返回 None（惰性清理），且不会写进状态表。
+        coordinator.save_link("UID_EXPIRED", "http://old".to_string(), now_unix_secs() - 1);
+        assert!(coordinator.get_cached_link("UID_EXPIRED").is_none());
+        let text = fs::read_to_string(state_file(&dir)).unwrap();
+        assert!(!text.contains("UID_EXPIRED"), "过期缓存不应持久化");
         fs::remove_dir_all(dir).unwrap();
     }
 

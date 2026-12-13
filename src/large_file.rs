@@ -9,12 +9,13 @@
 //   4. 本层只负责"下载/给出下载线索",删除消息、去重记账等判定留在业务层。
 
 use crate::api;
+use crate::dedup::DownloadCoordinator;
 use anyhow::{anyhow, Context, Result as AnyResult};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // 解析站请求必须带的浏览器头。
 // 需求：解析站校验 Referer/Origin/X-Requested-With/UA，缺一返回 403。
@@ -25,6 +26,9 @@ const RESOLVER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit
 // telegramdownloader.net: 点击冷却 30–50s，token 10min，直链 24h（次优先级）
 // 站点报错后临时降权时长：避免持续打一个限流中的站。
 const SITE_PENALTY: Duration = Duration::from_secs(300);
+// 直链缓存兜底有效期：站点未给出 expires_in、直链里也没有秒级时间戳时使用。
+// 需求：telegramdownload.org 直链实测 2 小时有效，取 2h 既能减少解析又不至于用到过期链接。
+const DEFAULT_LINK_TTL_SECS: i64 = 2 * 60 * 60;
 
 // 下载结果：业务层据此决定后续动作，不必知道底层通道。
 // Downloaded  → 记去重、按配置删消息
@@ -197,6 +201,54 @@ fn urlencode(text: &str) -> String {
     out
 }
 
+// 从直链 URL 或站点响应里提取过期时刻（Unix 秒）；取不到返回 None 由调用方用兜底 TTL。
+// 需求：org/net 两站协议不同，直链里可能带秒级时间戳参数（expires/expire/ts/e 等），
+//       站点响应也可能带 expires_in（相对秒数）；统一在这里尝试，不碰协议解析主体。
+// 思路：先扫 URL query 里常见的时间戳键（10 位 Unix 秒直接用，13 位毫秒除以 1000），
+//       再从响应 JSON 取 expires_in 加到当前时间；全部失败返回 None。
+fn extract_expire_at(direct_url: &str, resolve_body: Option<&str>) -> Option<i64> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    // URL query 里的秒级时间戳参数：无 '?' 的直链没有 query，直接跳过这一段。
+    if let Some(query) = direct_url.split_once('?').map(|(_, q)| q) {
+        for pair in query.split('&') {
+            let Some((key, value)) = pair.split_once('=') else { continue };
+            if !matches!(key, "expires" | "expire" | "expire_at" | "expireAt" | "ts" | "e") {
+                continue;
+            }
+            if let Ok(raw) = value.parse::<i64>() {
+                // 10 位按秒、13 位按毫秒处理，避免把毫秒当秒得到一个几十年后的过期时间。
+                let seconds = if raw > 10_000_000_000 { raw / 1000 } else { raw };
+                if seconds > now {
+                    return Some(seconds);
+                }
+            }
+        }
+    }
+    // 响应 JSON 里的 expires_in：相对秒数，从当前时刻加上它。
+    if let Some(body) = resolve_body {
+        if let Ok(parsed) = serde_json::from_str::<Value>(body) {
+            if let Some(secs) = parsed.get("expires_in").and_then(Value::as_i64) {
+                if secs > 0 {
+                    return Some(now + secs);
+                }
+            }
+        }
+    }
+    None
+}
+
+// 当前 Unix 秒（与 dedup 的过期判断基准一致，取不到时间时回退 0）。
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 // 统一下载入口。
 // 需求：小文件直接下，大文件给出可手动下载的线索；调用方不关心走哪条通道。
 // 通道探测顺序（信息量从高到低）：
@@ -212,6 +264,7 @@ pub async fn download(
     public_username: &str,
     resolver_sites: &[(u8, String)],
     health: &ResolverHealth,
+    coordinator: &DownloadCoordinator,
     proxy_url: &str,
     save_path: &Path,
     resume: bool,
@@ -229,6 +282,23 @@ pub async fn download(
             // 思路：逐个候选站尝试（每次重新 pick，跳过惩罚期站点），成功即返回；全失败才降级手动链接。
             if !resolver_sites.is_empty() && !public_username.trim().is_empty() {
                 let telegram_link = manual_link(public_username, message_id);
+                // 缓存复用：解析前先看同一文件是否有未过期的直链，命中则跳过解析，
+                // 直接走 curl 下载，保住解析站每日有限的免费额度。
+                // 缓存键用 file_id：它在调用方（tasks.rs）稳定传入，且与解析站的 t.me 链接一一对应，
+                // 同一文件重复下载时命中同一条缓存记录。
+                let cache_key = file_id;
+                if let Some(cached) = coordinator.get_cached_link(cache_key) {
+                    println!("[large-file-source] channel=resolver cache=hit site=cached");
+                    match curl_download(proxy_url, &cached.url, save_path, resume) {
+                        Ok(bytes_written) => {
+                            return Ok(DownloadOutcome::Downloaded(bytes_written));
+                        }
+                        Err(cache_err) => {
+                            // 缓存直链失效（过期/被删）不能让整次下载失败，落到解析站重新换链。
+                            eprintln!("[large-file-source] 缓存直链下载失败，转解析站重新解析: {:#}", cache_err);
+                        }
+                    }
+                }
                 // 尝试次数上限 = 站点数，避免无限循环。
                 for _ in 0..resolver_sites.len() {
                     let Some((priority, base)) = health.pick(resolver_sites) else { break };
@@ -236,6 +306,11 @@ pub async fn download(
                         Ok(Some(direct)) => {
                             match curl_download(proxy_url, &direct, save_path, resume) {
                                 Ok(bytes_written) => {
+                                    // 解析成功且下载完成：把直链与过期时刻存进缓存，下次同文件直接复用。
+                                    // 过期时间从直链参数/站点响应提取，取不到按兜底 TTL（2h）。
+                                    let expire_at = extract_expire_at(&direct, None)
+                                        .unwrap_or_else(|| now_unix_secs() + DEFAULT_LINK_TTL_SECS);
+                                    coordinator.save_link(cache_key, direct.clone(), expire_at);
                                     println!("[large-file-source] channel=resolver site={} priority={}", base, priority);
                                     return Ok(DownloadOutcome::Downloaded(bytes_written));
                                 }
@@ -296,6 +371,11 @@ fn curl_download(
     command
         .arg("-fLsS")
         .arg("--http1.1")
+        // --retry 只对传输层瞬时错误（如 curl 18 连接中断）重试，不重试 HTTP 502（那会快速失败换站）。
+        // 需求：net 站常在中途断流，续传需要重试；org 站 502 应立即失败换站，不能干等。
+        // 思路：不加 --retry-all-errors（那会把 502 也重试）；配合 -C - 实现断点续传。
+        .arg("--retry").arg("3")
+        .arg("--retry-delay").arg("2")
         .arg("--connect-timeout").arg("15")
         .arg("--max-time").arg("1800");
     // 续传：仅当文件已存在且状态标记为中断残留时用 -C -，让 curl 从断点继续而非重下。
@@ -418,6 +498,39 @@ mod tests {
         assert_eq!(urlencode("https://t.me/a/1?x=1&y=2"), "https%3A%2F%2Ft.me%2Fa%2F1%3Fx%3D1%26y%3D2");
     }
 
+    // 过期时间提取：直链 query 里的秒级/毫秒级时间戳都能解析。
+    #[test]
+    fn extract_expire_at_reads_url_timestamp() {
+        let now = now_unix_secs();
+        let secs = now + 7200;
+        assert_eq!(
+            extract_expire_at(&format!("http://dl/file?expires={}", secs), None),
+            Some(secs)
+        );
+        // 13 位毫秒时间戳应除以 1000，不能当成秒（否则过期时间会大到离谱）。
+        assert_eq!(
+            extract_expire_at(&format!("http://dl/file?ts={}000", secs), None),
+            Some(secs)
+        );
+    }
+
+    // 过期时间提取：站点响应 expires_in（相对秒数）也能用。
+    #[test]
+    fn extract_expire_at_reads_expires_in() {
+        let now = now_unix_secs();
+        let got = extract_expire_at("http://dl/file", Some(r#"{"expires_in":3600}"#));
+        assert!(got.is_some());
+        let delta = got.unwrap() - now;
+        assert!(delta >= 3599 && delta <= 3601, "expires_in 应转成约当前时间+3600 秒");
+    }
+
+    // 直链与响应都没有过期信息时返回 None，由调用方用兜底 TTL。
+    #[test]
+    fn extract_expire_at_returns_none_without_hints() {
+        assert_eq!(extract_expire_at("http://dl/file", None), None);
+        assert_eq!(extract_expire_at("http://dl/file?expires=abc", Some("{}")), None);
+    }
+
     // 直链下载实测（需环境变量提供直链与代理）：
     //   TEST_DIRECT_URL=<直链> TEST_PROXY_URL=<代理> cargo test -- --ignored
     // 默认忽略：直链有时效、依赖外部站，不进常规测试；用于手动验证解析通道最后一环。
@@ -435,4 +548,5 @@ mod tests {
         assert_eq!(std::fs::metadata(&out).unwrap().len(), written as u64, "落盘大小应与返回一致");
         let _ = std::fs::remove_file(&out);
     }
+
 }

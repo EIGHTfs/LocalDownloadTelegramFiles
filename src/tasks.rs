@@ -1,0 +1,115 @@
+// 下载任务执行模块：并发 spawn + 下载 + 状态更新 + 删消息。
+// 需求：下载可能很慢（解析站故障、大文件），必须不阻塞主循环；每个任务带
+//       message_id/unique_id 的 tracing Span，日志能按任务过滤排查。
+// 思路：tokio::spawn fire-and-forget；状态更新与删消息都在任务内完成；主循环只派发。
+
+use local_download_telegram_files::{api, dedup, large_file};
+use local_download_telegram_files::config::Config;
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tracing::Instrument;
+
+// 启动一个后台下载任务。
+// 需求：单文件卡住不堵其它消息；Span 绑定 message_id/unique_id，任务内日志自动带上下文。
+pub fn spawn_task(
+    client: Arc<reqwest::Client>,
+    config: Arc<Config>,
+    health: Arc<large_file::ResolverHealth>,
+    coordinator: Arc<dedup::DownloadCoordinator>,
+    task: dedup::PendingTask,
+    save_path: PathBuf,
+    resume: bool,
+    chat_id: Option<i64>,
+) {
+    let span = tracing::info_span!(
+        "download_task",
+        message_id = task.message_id,
+        unique_id = %task.file_unique_id,
+        file = %task.name,
+        resume = resume
+    );
+    tokio::spawn(
+        async move {
+            tracing::info!(?save_path, "下载任务开始");
+            process_task(&client, &config, &health, &coordinator, &task, &save_path, resume).await;
+            // 下载成功后按配置删消息；失败（需手动下载）时保留消息供用户重试。
+            if let Some(chat_id) = chat_id {
+                if config.delete_after && coordinator.is_done(&task.file_unique_id) {
+                    match api::delete_message(&client, &config.base, chat_id, task.message_id).await {
+                        Ok(()) => tracing::info!("消息已删除"),
+                        Err(err) => tracing::warn!(error = %err, "删除消息失败"),
+                    }
+                } else {
+                    tracing::info!("保留消息（下载失败或配置为不删除）");
+                }
+            }
+        }
+        .instrument(span),
+    );
+}
+
+// 处理一个已占用下载权的任务：下载 → 更新状态。
+// 需求：主循环与启动恢复共用同一逻辑；Err 只告警不让 bot 退出。
+async fn process_task(
+    client: &reqwest::Client,
+    config: &Config,
+    health: &large_file::ResolverHealth,
+    coordinator: &dedup::DownloadCoordinator,
+    task: &dedup::PendingTask,
+    save_path: &std::path::Path,
+    resume: bool,
+) {
+    let outcome = match large_file::download(
+        client,
+        &config.base,
+        &task.file_id,
+        task.message_id,
+        &config.public_group_username,
+        &config.resolver_sites,
+        health,
+        coordinator,
+        &config.proxy_url,
+        save_path,
+        resume,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            tracing::error!(error = %err, "下载流程异常");
+            large_file::DownloadOutcome::NeedsManual {
+                url: if config.public_group_username.is_empty() {
+                    None
+                } else {
+                    Some(format!(
+                        "https://t.me/{}/{}",
+                        config.public_group_username, task.message_id
+                    ))
+                },
+                reason: err.to_string(),
+            }
+        }
+    };
+    match outcome {
+        large_file::DownloadOutcome::Downloaded(size) => {
+            tracing::info!(size_bytes = size, "下载完成");
+            coordinator.mark_done(&task.file_unique_id);
+        }
+        large_file::DownloadOutcome::NeedsManual { url, reason } => {
+            tracing::warn!(reason = %reason, url = ?url, "下载失败，保留消息待手动处理");
+            coordinator.mark_failed(&task.file_unique_id);
+        }
+    }
+}
+
+// 从一条消息中提取 chat_id 和 message_id（白名单/命令处理需要）。
+// 需求：主循环里多处要用这两个字段，收敛成纯函数便于测试。
+pub fn message_identity(message: &Value) -> Option<(i64, i64)> {
+    let chat_id = message
+        .get("chat")?
+        .get("id")?
+        .as_i64()?;
+    let message_id = message.get("message_id")?.as_i64()?;
+    Some((chat_id, message_id))
+}

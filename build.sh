@@ -21,6 +21,8 @@ fi
 # 需求：跨环境迁移后工具链不在默认 HOME 时，构建仍能定位到它。
 [ -n "${RUSTUP_HOME:-}" ] && export RUSTUP_HOME
 [ -n "${CARGO_HOME:-}" ] && export CARGO_HOME
+# crates 镜像索引（可选）：configured 后 cargo 拉依赖走镜像。
+[ -n "${CARGO_REGISTRIES_CRATES_IO_INDEX:-}" ] && export CARGO_REGISTRIES_CRATES_IO_INDEX
 
 # ② 自探测 cargo：环境变量覆盖 → PATH → 常见绝对路径，逐一校验可执行。
 # 需求：不同机器 cargo 位置不同，写死 $HOME/.cargo/bin 别人必失败。
