@@ -20,6 +20,17 @@ pub enum DownloadOutcome {
     NeedsManual { url: Option<String>, reason: String },
 }
 
+// 拼大文件手动下载链接。纯函数便于单测；username 去掉可能的 @ 前缀与首尾空白。
+// 需求：Bot API 下不了大文件，需给出 t.me 公开消息链接供外部下载器使用。
+// 思路：只做字符串拼接，不碰网络与配置；message_id 来自触发下载的那条消息。
+fn manual_link(public_username: &str, message_id: i64) -> String {
+    format!(
+        "https://t.me/{}/{}",
+        public_username.trim().trim_start_matches('@'),
+        message_id
+    )
+}
+
 // 统一下载入口。
 // 需求：小文件直接下，大文件给出可手动下载的线索；调用方不关心走哪条通道。
 // 通道探测顺序（信息量从高到低）：
@@ -48,11 +59,7 @@ pub async fn download(
             if !public_username.trim().is_empty() {
                 println!("[large-file-source] channel=public_link");
                 return Ok(DownloadOutcome::NeedsManual {
-                    url: Some(format!(
-                        "https://t.me/{}/{}",
-                        public_username.trim().trim_start_matches('@'),
-                        message_id
-                    )),
+                    url: Some(manual_link(public_username, message_id)),
                     reason: err.to_string(),
                 });
             }
@@ -62,5 +69,30 @@ pub async fn download(
                 reason: err.to_string(),
             });
         }
+    }
+}
+
+// ============================================================
+// 单元测试：覆盖大文件手动下载链接的拼接。
+// 运行环境：cargo test（纯字符串逻辑，无需网络）。
+// 说明：测的是纯函数 manual_link，不测 download（那条链路涉及网络，属集成测试范畴）。
+// ============================================================
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // username 带 @ 前缀要去掉，message_id 原样进 URL。
+    #[test]
+    fn manual_link_strips_at_prefix() {
+        assert_eq!(
+            manual_link("@SomeGroup", 123),
+            "https://t.me/SomeGroup/123"
+        );
+    }
+
+    // username 首尾空白被 trim，不产生带空格的链接。
+    #[test]
+    fn manual_link_trims_whitespace() {
+        assert_eq!(manual_link("  Group  ", 7), "https://t.me/Group/7");
     }
 }

@@ -76,6 +76,13 @@ else
   echo "[build] C 工具链: $CC（系统/配置）"
 fi
 
-# ④ 在项目根执行构建。exec 保留退出码。
+# ④ 在项目根执行：默认构建 release；第一个参数为 test 时跑单元测试（工具链探测完全复用）。
+# 需求：测试与构建共用同一套自探测，避免各记一长串环境变量；别人有系统工具链时直接 cargo test。
+# 思路：子命令只识别第一个参数，其余参数透传给 cargo；exec 保留退出码。
 cd "$ROOT"
+if [ "${1:-}" = "test" ]; then
+  shift
+  echo "[build] 运行单元测试: cargo test"
+  exec "$CARGO" test "$@"
+fi
 exec "$CARGO" build --release "$@"
