@@ -7,7 +7,9 @@ use serde_json::{json, Value};
 
 // 调 getUpdates 长轮询。
 // 需求：拿到新消息且不重复处理。
-// 思路：传 offset/timeout，并限定只要 message 类更新，降低无关负载。
+// 思路：传 offset/timeout，并限定只要 message 类更新，降低无关负载；
+//       外层再包一层 tokio 超时——代理下长轮询连接可能僵死（服务端不返回、reqwest 读超时不触发），
+//       外层超时能强制放弃并重连，避免 bot 卡死再也不收消息。
 pub async fn get_updates(
     client: &reqwest::Client,
     base: &str,
@@ -15,17 +17,25 @@ pub async fn get_updates(
     timeout: u64,
 ) -> Result<Value> {
     let url = format!("{}/getUpdates", base);
-    let response = client
-        .post(&url)
-        .json(&json!({
-            "offset": offset,
-            "timeout": timeout,
-            "allowed_updates": ["message"]
-        }))
-        .send()
-        .await
-        .context("getUpdates 请求失败")?;
-    let body = response.text().await.context("读取 getUpdates 响应失败")?;
+    // 外层超时 = 服务端长轮询超时 + 15 秒网络余量。
+    // 需求：代理下连接僵死时强制重连；15 秒余量避免误杀正常长轮询。
+    // 思路：tokio::time::timeout 到点返回 Err，主循环捕获后重试，不 panic。
+    let budget = std::time::Duration::from_secs(timeout + 15);
+    let body = tokio::time::timeout(budget, async {
+        let response = client
+            .post(&url)
+            .json(&json!({
+                "offset": offset,
+                "timeout": timeout,
+                "allowed_updates": ["message"]
+            }))
+            .send()
+            .await
+            .context("getUpdates 请求失败")?;
+        response.text().await.context("读取 getUpdates 响应失败")
+    })
+    .await
+    .context("getUpdates 外层超时（连接僵死，将重连）")??;
     let parsed: Value = serde_json::from_str(&body).context("getUpdates 响应不是合法 JSON")?;
     if parsed.get("ok") != Some(&Value::Bool(true)) {
         return Err(anyhow!("getUpdates 返回错误: {}", body));

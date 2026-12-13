@@ -31,6 +31,10 @@ pub struct Config {
     // 公开群的 username（不含 @）。群设为公开并设用户名后，
     // 大文件（>20MB，Bot API 下不了）可拼 t.me/<username>/<message_id> 链接交给网页下载器手动拉取。
     pub public_group_username: String,
+    // 网页解析站 base 地址（如 https://telegramdownloader.net）。留空 = 不启用自动解析通道。
+    // 需求：大文件 Bot API 下不了，自动把 t.me 链接交给解析站换直链并下载，省去手工贴链接。
+    // 思路：解析站是外部第三方服务，地址必须可配置；默认空避免未经同意就对外发请求。
+    pub resolver_base: String,
 }
 
 impl Config {
@@ -86,6 +90,13 @@ impl Config {
             .trim_start_matches("https://t.me/")
             .trim_start_matches("t.me/")
             .to_string();
+        // 解析站 base：规范化去掉末尾斜杠，留空则不启用自动解析。
+        // 需求：地址来自配置，不写死；用户可随时换站或关闭。
+        // 思路：只做去尾斜杠，不校验可达性（网络问题留给运行时，启动不该因外部站失败）。
+        let resolver_base = env_or("RESOLVER_BASE", "")
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
 
         fs::create_dir_all(&download_dir)
             .with_context(|| format!("无法创建下载目录 {:?}", download_dir))?;
@@ -105,6 +116,7 @@ impl Config {
             group_by_source,
             dir_template,
             public_group_username,
+            resolver_base,
         })
     }
 }

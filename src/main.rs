@@ -41,10 +41,11 @@ async fn main() -> Result<()> {
     }
     let client = builder.build().context("构建 HTTP 客户端失败")?;
 
-    // 去重集合启动时载入一次，整个进程共享；下载成功后追加并落盘。
-    // 需求：同一文件重复转发只下一份，且重启后仍记得已下载过的文件。
-    let mut seen = dedup::load_seen(&config.download_dir);
-    println!("已载入去重记录: {} 条", seen.len());
+    // 下载协调器：状态表 + 双重锁，防止同一文件被并发下载（含跨进程）；中断的可续传。
+    // 需求：先防并发，再判续传——这是明确的顺序要求。
+    // 思路：coordinator 内部 Mutex 管状态、锁目录做跨进程互斥；不再用旧 seen HashSet。
+    let coordinator = dedup::DownloadCoordinator::new(&config.download_dir);
+    println!("下载协调器就绪（状态文件: {:?}）", config.download_dir.join(".seen.json"));
 
     // 长轮询主循环：offset 用"已处理 update_id + 1"推进，保证消息不重不漏。
     // 需求：稳定收消息且失败能自恢复；无消息时长轮询自然挂起，不空转打爆 API。
@@ -53,7 +54,8 @@ async fn main() -> Result<()> {
         let updates = match api::get_updates(&client, &config.base, offset, config.poll_timeout).await {
             Ok(value) => value,
             Err(err) => {
-                eprintln!("拉取更新失败，3 秒后重试: {}", err);
+                // 打印完整错误链（{:#} 展开 source chain），代理/TLS 排障时能一眼看到根因。
+                eprintln!("拉取更新失败，3 秒后重试: {:#}", err);
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 continue;
             }
@@ -107,9 +109,10 @@ async fn main() -> Result<()> {
                 continue;
             };
 
-            // 去重：file_unique_id 相同即同一文件，跳过下载但仍按配置删消息。
-            // 需求：同一文件重复转发只下一份（file_id 每次转发都变，不能用来判断）。
-            let is_duplicate = seen.contains(&meta.file_unique_id);
+            // 先占下载权（防并发），再决定是否续传。
+            // 需求：同一文件重复转发/重复进程都不能并发下载；中断的半成品要续传而非重下。
+            // 思路：try_acquire 内部用 Mutex + 锁目录原子判断；acquired=false 说明已 done 或正在下载，跳过。
+            let (acquired, resume) = coordinator.try_acquire(&meta.file_unique_id);
             // 路径决策集中在 message::path_for_message，按来源群分目录由 GROUP_BY_SOURCE 控制。
             let save_path = message::path_for_message(
                 &config.download_dir,
@@ -120,34 +123,52 @@ async fn main() -> Result<()> {
                 &config.dir_template,
             );
 
-            // 下载结果决定消息去留：只有大文件需手动下载时保留消息，其余情况（已下载/重复）按配置删。
-            // 需求：t.me 链接随消息存在，删了大文件就没法下载了。
+            // 下载结果决定消息去留：只有大文件需手动下载时保留消息，其余情况（已下载/被占用）按配置删。
+            // 注意：被占用(acquired=false)时不删消息——对方可能还在下，删了没法追溯。
             let mut keep_for_manual = false;
-            if is_duplicate {
-                println!("跳过重复文件: {} (unique_id={})", meta.name, meta.file_unique_id);
+            if !acquired {
+                println!("跳过（已完成或正在下载中）: {} (unique_id={})", meta.name, meta.file_unique_id);
+                keep_for_manual = true;
             } else {
+                if resume {
+                    println!("检测到中断残留，续传: {} (unique_id={})", meta.name, meta.file_unique_id);
+                }
                 // 下载统一走适配层：小文件走 Bot API，大文件适配层给出 t.me 手动链接线索。
-                // 业务层不关心底层通道，只按 outcome 决定记账与是否删消息。
-                match large_file::download(
+                // 单条消息下载失败不能让整个 bot 退出，Err 只告警并保留消息。
+                let outcome = match large_file::download(
                     &client,
                     &config.base,
                     &meta.file_id,
                     message_id,
                     &config.public_group_username,
+                    &config.resolver_base,
+                    &config.proxy_url,
                     &save_path,
+                    resume,
                 )
-                .await?
+                .await
                 {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        eprintln!("下载流程异常 (file={}, message_id={}): {:#}", meta.name, message_id, err);
+                        large_file::DownloadOutcome::NeedsManual {
+                            url: if config.public_group_username.is_empty() {
+                                None
+                            } else {
+                                Some(format!("https://t.me/{}/{}", config.public_group_username, message_id))
+                            },
+                            reason: err.to_string(),
+                        }
+                    }
+                };
+                match outcome {
                     large_file::DownloadOutcome::Downloaded(size) => {
                         println!(
                             "已下载: {:?} ({} 字节) [chat_id={} message_id={}]",
                             save_path, size, chat_id, message_id
                         );
-                        // 下载成功后立即记录指纹；写失败只告警，不影响已下载的文件。
-                        seen.insert(meta.file_unique_id.clone());
-                        if let Err(err) = dedup::save_seen(&config.download_dir, &seen) {
-                            eprintln!("保存去重记录失败: {}", err);
-                        }
+                        // 下载成功才转 done 并释放锁；失败在下面 mark_failed 回滚。
+                        coordinator.mark_done(&meta.file_unique_id);
                     }
                     large_file::DownloadOutcome::NeedsManual { url, reason } => {
                         eprintln!("下载失败 (file={}, message_id={}): {}", meta.name, message_id, reason);
@@ -155,6 +176,8 @@ async fn main() -> Result<()> {
                             Some(link) => eprintln!("  → 大文件请手动下载: {}", link),
                             None => eprintln!("  → 未配置公开群 username，无法生成手动下载链接"),
                         }
+                        // 失败回滚状态、释放锁，下次可重试/续传。
+                        coordinator.mark_failed(&meta.file_unique_id);
                         // 需手动下载：保留消息，不删。
                         keep_for_manual = true;
                     }

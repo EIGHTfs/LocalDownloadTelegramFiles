@@ -4,7 +4,9 @@
 
 - 免 Telegram API ID：走 Bot API，只需 @BotFather 发的 bot token
 - 平台无关：纯 Rust（reqwest + rustls），无 openssl/C 库依赖，可在 NAS / 电脑 / Termux 构建
-- 自动去重：以 Telegram 的 `file_unique_id` 为指纹，同一文件重复转发只下载一份（记录保存在 `downloads/.seen.json`，重启不丢）
+- 自动去重与并发锁：以 Telegram 的 `file_unique_id` 为指纹，状态存 `downloads/.seen.json`；
+  同一文件重复转发只下一份；进程内 Mutex + 锁目录双重互斥，防止并发下同一个文件（含多个 bot 进程）；
+  中断的半成品标记 `downloading`，下次用 curl `-C -` 续传而非重下
 - 白名单：只处理授权群，避免 bot 被拉进任意群就下载
 - 按来源群分类：按被转发的原始群建子文件夹，目录名格式可配置
 
@@ -18,7 +20,7 @@
 
 ```bash
 # 1. 填配置
-cp .env.example .env
+cp env.example .env
 #   编辑 .env，填入 TELEGRAM_BOT_TOKEN
 
 # 2. 拿群 id 并加入白名单（关键，白名单为空会拒绝所有消息）
@@ -49,6 +51,15 @@ bash build.sh
 ```
 
 探测不到 cargo 或 cc 时，脚本会明确报错并提示怎么配，不会静默失败。
+
+## 去重、并发锁与续传
+
+- `downloads/.seen.json` 是状态表：`{file_unique_id: "downloading"|"done"}`
+- 下载前先占用锁（进程内 Mutex + `downloads/.locks/<uid>/` 锁目录）：
+  - 已 `done` 或正在下载 → 跳过，不会重复下
+  - 状态 `downloading` 但进程已崩（锁目录 pid 失效）→ 续传
+- 大文件用 `curl -C -` 续传中断的半成品，不会从头重下
+- 锁目录在 `downloads/` 内（已 gitignore）；状态文件旧格式（纯数组）自动兼容为 done
 
 ## 单元测试
 
@@ -110,7 +121,7 @@ bash build.sh test
    curl -L -C - -x http://127.0.0.1:7890 -o 文件.zip "<直链>"
    ```
 
-实测：825MB 的 zip 通过直链完整下载，ZIP 校验通过（232 条目），约 2.9MB/s。
+实测：公开频道的大文件 zip 通过直链完整下载，ZIP 完整性校验通过。
 注意：解析站的网页按钮在部分浏览器里不好用，但拿到的**直链用命令行下载可靠**；直链有有效期，拿到后尽快下。第三方解析站请自行评估隐私风险。
 
 不填 `PUBLIC_GROUP_USERNAME` 时，大文件仅打印失败日志，不打印链接。
@@ -121,7 +132,7 @@ bash build.sh test
 - `src/config.rs`：配置读取（token/白名单/分组模板等）
 - `src/api.rs`：Telegram Bot API 调用（getUpdates/getFile/download/delete/sendMessage）
 - `src/message.rs`：消息解析（文件提取、来源群识别、路径决策）
-- `src/dedup.rs`：去重记录读写
+- `src/dedup.rs`：下载状态机 + 进程内 Mutex + 跨进程锁目录（do not modify while another bot is running）
 - `src/model.rs`：数据结构
 - `tool/`：代理与构建工具（mihomo、用户态 gcc 脚本，均不入库）
 - `downloads/`：下载落盘目录（自动生成，被忽略）
