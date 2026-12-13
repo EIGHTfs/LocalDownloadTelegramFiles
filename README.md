@@ -36,6 +36,20 @@ setsid ./target/release/local-download-telegram-files
 
 也可用 `cargo run --release`（需先保证 C 工具链环境变量已配，见 build.sh）。
 
+## 构建配置
+
+`build.sh` 自探测工具链：有系统 `cargo` + `cc/gcc` 时零配置直接构建；没有系统 C 编译器时，
+若项目根存在 `sysroot/`（用户态 gcc，本仓库不附带），会自动用它。
+工具链不在默认位置时，复制 `build.env.example` 为 `build.env` 并填写路径（`build.env` 不入库）：
+
+```bash
+cp build.env.example build.env
+# 按需填 CARGO_BIN / RUSTUP_HOME / CARGO_HOME / CC / SYSROOT_DIR
+bash build.sh
+```
+
+探测不到 cargo 或 cc 时，脚本会明确报错并提示怎么配，不会静默失败。
+
 ## 白名单与共享
 
 - `ALLOWED_CHAT_IDS` 逗号分隔，**可填多个群**（如 `-1001111111111,-1002222222222`），空 = 拒绝所有（安全默认）
