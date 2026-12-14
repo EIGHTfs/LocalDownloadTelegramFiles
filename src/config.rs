@@ -33,12 +33,9 @@ pub struct Config {
     // 大文件（>20MB，Bot API 下不了）可拼 t.me/<username>/<message_id> 链接交给网页下载器手动拉取。
     pub public_group_username: String,
     // 解析站列表：来自 config/resolvers.json 的结构化配置，按优先级降序使用。
-    // 需求：站点地址与协议完全由配置决定，代码不再写死任何具体域名；
+    // 需求：站点地址、协议与冷却间隔完全由配置决定，代码不再写死任何具体域名；
     //       优先级大者优先，相等则运行时按配置顺序轮转；空列表 = 不启用自动解析。
     pub resolver_sites: Vec<ResolverSite>,
-    // 解析间隔（毫秒）：串行解析时两次请求之间的最小间隔。
-    // 需求：站点限制"同一文件 30s 冷却"，且短时间高频易触发限流；默认 30 秒。
-    pub resolve_interval_ms: u64,
 }
 
 impl Config {
@@ -99,11 +96,6 @@ impl Config {
         fs::create_dir_all(&download_dir)
             .with_context(|| format!("无法创建下载目录 {:?}", download_dir))?;
 
-        // 解析间隔：环境变量可覆盖，解析失败时取默认值，不阻断启动。
-        let resolve_interval_ms = env_or("RESOLVE_INTERVAL_MS", "30000")
-            .parse::<u64>()
-            .unwrap_or(30000);
-
         // base 形如 https://api.telegram.org/bot<token>，所有 API 方法都拼在它后面。
         let base = format!("{}/bot{}", api_base.trim_end_matches('/'), token);
 
@@ -113,7 +105,6 @@ impl Config {
             download_dir,
             delete_after,
             proxy_url,
-            resolve_interval_ms,
             client_timeout: Duration::from_secs(40),
             client_connect_timeout: Duration::from_secs(10),
             allowed_chats,
@@ -137,7 +128,7 @@ pub enum ResolverProtocol {
     FormToken,
 }
 
-// 一个解析站的配置项。
+    // 一个解析站的配置项。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResolverSite {
@@ -147,6 +138,10 @@ pub struct ResolverSite {
     pub base: String,
     // 协议选择子，只能是 json_same_host 或 form_token。
     pub protocol: ResolverProtocol,
+    // 该站两次解析之间的最小间隔（毫秒）。缺失时按 0 处理（不额外冷却）。
+    // 需求：每站冷却策略不同，间隔必须由站点配置给出；非法值由 serde(default) 前的清洗流程兜底。
+    #[serde(default)]
+    pub interval_ms: u64,
 }
 
 // 读取结构化解析站配置。
@@ -227,6 +222,7 @@ mod tests {
         assert_eq!(sites[0].base, "https://site-a.example");
         assert_eq!(sites[0].protocol, ResolverProtocol::JsonSameHost);
         assert_eq!(sites[1].protocol, ResolverProtocol::FormToken);
+        assert_eq!(sites[0].interval_ms, 0, "未配置 interval_ms 时默认 0");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -245,6 +241,26 @@ mod tests {
         let sites = load_resolver_sites(Some(&dir));
         assert_eq!(sites.len(), 1);
         assert_eq!(sites[0].base, "https://good.example");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 冷却间隔缺失时默认 0（不冷却）；非法类型按无效条目跳过，不阻断其它站点。
+    #[test]
+    fn load_resolver_sites_interval_defaults_and_bad_value() {
+        let dir = temp_config_dir("interval");
+        fs::write(
+            dir.join("resolvers.json"),
+            r#"[
+                {"priority": 2, "base": "https://no-interval.example", "protocol": "form_token"},
+                {"priority": 1, "base": "https://valid.example", "protocol": "form_token", "interval_ms": 15000},
+                {"priority": 1, "base": "https://bad.example", "protocol": "form_token", "interval_ms": "oops"}
+            ]"#,
+        )
+        .unwrap();
+        let sites = load_resolver_sites(Some(&dir));
+        assert_eq!(sites.len(), 2, "非法 interval_ms 的条目应被跳过");
+        assert_eq!(sites[0].interval_ms, 0, "缺失 interval_ms 默认 0");
+        assert_eq!(sites[1].interval_ms, 15000);
         let _ = fs::remove_dir_all(&dir);
     }
 

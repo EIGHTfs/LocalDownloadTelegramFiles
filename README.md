@@ -134,14 +134,15 @@ bash build.sh test
       { "priority": 1, "base": "https://站点B", "protocol": "form_token" }
    ]
    ```
-    `priority` 大者优先、同级随机；`protocol` 只有 `json_same_host`（两步 JSON 换直链）和
-    `form_token`（token + 表单换直链）两种，代码只按协议分派，不认域名。
-   某站报错/限流自动临时降权换站，恢复后回到原优先级。
+    `priority` 大者优先、同级按配置顺序轮转；`protocol` 只有 `json_same_host`（两步 JSON 换直链）和
+    `form_token`（token + 表单换直链）两种，代码只按协议分派，不认域名；
+    `interval_ms` 是该站两次解析之间的最小冷却毫秒数（缺省 0 = 不冷却）。
+   某站报错/限流自动临时降权换站，轮到冷却中的站会直接跳到下一个可用站；恢复后回到原优先级。
    文件不存在或损坏 = 不启用自动解析，只打印 t.me 链接供手动处理；
    路径可用环境变量 `RESOLVERS_CONFIG_DIR` 覆盖（默认 `./config`）。
 
-   各站配额/冷却/直链有效期不同，按站点实际说明填写；`RESOLVE_INTERVAL_MS` 默认 30s
-   是常见的同文件冷却下限，调小可能触发限流。
+    各站配额/直链有效期不同，按站点实际说明填写；每站冷却间隔写在各自条目的
+    `interval_ms`（默认 0 = 不冷却），调得太小可能触发站点限流。
 
 不填 `PUBLIC_GROUP_USERNAME` 时，大文件仅打印失败日志，不打印链接。
 
@@ -160,7 +161,7 @@ bash build.sh test
 ## 串行解析与错误分发（0.2.2）
 
 - 解析全局串行（Semaphore(1)）：一次性转发几十个文件时按顺序解析，不会同时冲击解析站
-- 解析间隔 `RESOLVE_INTERVAL_MS`（默认 30s，对应站点同文件冷却限制）
+- 每站冷却间隔写在 `config/resolvers.json` 条目的 `interval_ms`（缺省 0 = 不冷却）
 - 错误工厂分类（429 限流 / 5xx 站点故障 / curl18 传输中断 / 确定性失败 / 未知），
   按类别决定降权时长（15min/5min/1min）与是否换站；确定性失败不降权
 - 复合错误按严重度取最高（429 > 5xx > curl18 > 404）；字节数里的 500/503 不会误判为 HTTP 码

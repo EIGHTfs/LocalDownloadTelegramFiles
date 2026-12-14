@@ -28,30 +28,6 @@ fn resolve_semaphore() -> &'static tokio::sync::Semaphore {
     RESOLVE_SEMAPHORE.get_or_init(|| tokio::sync::Semaphore::const_new(1))
 }
 
-// 上次解析请求的 Unix 毫秒时间戳（0 = 还没解析过）。
-// 需求：两次解析之间至少间隔 resolve_interval_ms，避免触发站点 30s 冷却。
-static LAST_RESOLVE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-// 等待到可以发起下一次解析：距上次解析不足 interval 就 sleep 补足。
-async fn wait_resolve_interval(interval_ms: u64) {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    let last = LAST_RESOLVE_MS.load(std::sync::atomic::Ordering::Relaxed);
-    if last != 0 {
-        let elapsed_ms = now_ms.saturating_sub(last);
-        if elapsed_ms < interval_ms {
-            tokio::time::sleep(Duration::from_millis(interval_ms - elapsed_ms)).await;
-        }
-    }
-    let actual_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    LAST_RESOLVE_MS.store(actual_ms, std::sync::atomic::Ordering::Relaxed);
-}
-
 // 解析站请求必须带的浏览器头。
 // 需求：解析站校验 Referer/Origin/X-Requested-With/UA，缺一返回 403。
 const RESOLVER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -98,14 +74,15 @@ fn manual_link(public_username: &str, message_id: i64) -> String {
     )
 }
 
-// 解析站运行健康度：记录各站被降权到的时刻（到点自动恢复），以及同级站点的轮转游标。
+// 解析站运行健康度：记录惩罚期、轮转游标、每站上次解析时刻（冷却）。
 // 需求：动态判定"体验"——某站报错/限流就临时降权，恢复后回到原优先级，不永久剔除。
-// 思路：惩罚期用 Mutex<HashMap<站点URL, Instant>>；轮转游标用 Mutex<HashMap<优先级, usize>>，
-//       所有文件共用一份游标（按优先级分组），组内按顺序选、全组轮完重置从头。
+// 思路：三项状态都用 Mutex 保护、进程内共享、不持久化：
+//       惩罚期按站、轮转游标按优先级分组、上次解析时刻按站。
 #[derive(Default)]
 pub struct ResolverHealth {
     penalized_until: Mutex<HashMap<String, Instant>>,
     rotation_cursors: Mutex<HashMap<u8, usize>>,
+    last_resolve: Mutex<HashMap<String, Instant>>,
 }
 
 impl ResolverHealth {
@@ -125,37 +102,60 @@ impl ResolverHealth {
             .unwrap_or(false)
     }
 
-    // 按优先级选一个站：过滤惩罚期站点 → 取有可用站的最高优先级组 → 组内顺序轮转。
-    // 需求：限制少体验好的优先级高；优先级相等时按顺序轮转，保证每个站均衡分担。
-    // 思路：按优先级降序找第一个可用组；用全局游标在该组"未惩罚的站点列表"里取一个，
-    //       游标走到末尾即归零；全被降权时退而求其次返回最高级站点保证会试一次。
-    pub fn pick(&self, sites: &[ResolverSite]) -> Option<ResolverSite> {
+    // 某站是否仍在自己的冷却期：间隔来自站点配置 interval_ms，未解析过的站不冷却。
+    fn cooldown_remaining(&self, site: &ResolverSite) -> Duration {
+        if site.interval_ms == 0 { return Duration::ZERO; }
+        let last = self.last_resolve.lock().ok().and_then(|map| map.get(&site.base).copied());
+        let Some(last) = last else { return Duration::ZERO; };
+        Duration::from_millis(site.interval_ms).saturating_sub(last.elapsed())
+    }
+
+    // 标记某站"刚发起解析"，冷却起点取真实请求时刻。
+    pub fn mark_resolved(&self, base: &str) {
+        if let Ok(mut map) = self.last_resolve.lock() {
+            map.insert(base.to_string(), Instant::now());
+        }
+    }
+
+    // 按优先级选站并返回需要等待的冷却时间：冷却中的站跳过，全站冷却时等最早可用站。
+    pub fn pick(&self, sites: &[ResolverSite]) -> Option<(ResolverSite, Duration)> {
         if sites.is_empty() { return None; }
         let mut max_priority = sites.iter().map(|site| site.priority).max()?;
+        let mut earliest_cooling: Option<(ResolverSite, Duration)> = None;
         loop {
             let available: Vec<&ResolverSite> = sites
                 .iter()
                 .filter(|site| site.priority == max_priority && !self.is_penalized(&site.base))
                 .collect();
             if !available.is_empty() {
-                // 同级顺序轮转：游标只记已选下标，全组轮完自动归零。
-                // 需求：随机会连续命中同一站，不能保证分担；轮转让组内每站依次承担一次解析。
-                // 思路：惩罚期站点已从 available 中剔除，游标在剩余站点上推进，不会选到被惩罚的站。
-                let mut cursors = self.rotation_cursors.lock().ok()?;
-                let cursor = cursors.entry(max_priority).or_insert(0);
-                if *cursor >= available.len() {
-                    *cursor = 0;
+                let ready: Vec<&ResolverSite> = available
+                    .iter()
+                    .copied()
+                    .filter(|site| self.cooldown_remaining(site).is_zero())
+                    .collect();
+                if !ready.is_empty() {
+                    let mut cursors = self.rotation_cursors.lock().ok()?;
+                    let cursor = cursors.entry(max_priority).or_insert(0);
+                    if *cursor >= ready.len() { *cursor = 0; }
+                    let chosen = ready[*cursor];
+                    *cursor += 1;
+                    return Some((chosen.clone(), Duration::ZERO));
                 }
-                let chosen = available[*cursor].clone();
-                *cursor += 1;
-                return Some(chosen);
+                // 该组全在冷却：记录等待最短者，继续检查更低优先级组有没有现成可用站。
+                for site in available {
+                    let remaining = self.cooldown_remaining(site);
+                    if earliest_cooling.as_ref().map(|(_, best)| remaining < *best).unwrap_or(true) {
+                        earliest_cooling = Some((site.clone(), remaining));
+                    }
+                }
             }
-            // 该优先级全被降权 → 降一级再试（全被降权时仍返回最高级，保证会试一次）。
             if max_priority == 0 { break; }
             max_priority -= 1;
         }
+        if let Some(cooling) = earliest_cooling { return Some(cooling); }
+        // 全部站点都在惩罚期：保持原兜底，返回最高优先级站保证至少试一次。
         let fallback = sites.iter().max_by_key(|site| site.priority)?;
-        Some(fallback.clone())
+        Some((fallback.clone(), Duration::ZERO))
     }
 }
 
@@ -353,7 +353,6 @@ pub async fn download(
     health: &ResolverHealth,
     coordinator: &DownloadCoordinator,
     proxy_url: &str,
-    resolve_interval_ms: u64,
     save_path: &Path,
     _resume: bool,
 ) -> AnyResult<DownloadOutcome> {
@@ -428,15 +427,18 @@ pub async fn download(
                 // 一次性转发几十个文件时按顺序解析，避免同时打站导致瞬时限流。
                 // 注意：只在调用解析站时持锁，缓存命中与直链下载不占锁（下载可并行）。
                 for _ in 0..resolver_sites.len() {
-                    let Some(site) = health.pick(resolver_sites) else { break };
+                    let Some((site, cooldown)) = health.pick(resolver_sites) else { break };
                     let base = site.base.as_str();
                     let priority = site.priority;
 
                     let direct = {
                         let _permit = resolve_semaphore().acquire().await;
-                        // 解析间隔：两次解析请求最小间隔由配置决定（默认 30s 冷却）。
-                        // 需求：即使串行，高频请求也会触发限流；持锁内等待保证全局节奏。
-                        wait_resolve_interval(resolve_interval_ms).await;
+                        // 每站独立冷却：只有全站都在冷却时才等待最早可用的那个站；
+                        // 轮到冷却中的站已被 pick 跳过，正常批量解析不空等。
+                        if !cooldown.is_zero() {
+                            tokio::time::sleep(cooldown).await;
+                        }
+                        health.mark_resolved(base);
                         match resolve_via_site(client, &site, &telegram_link).await {
                             Ok(direct) => direct,
                             Err(parse_err) => {
@@ -765,13 +767,14 @@ mod tests {
             priority,
             base: base.to_string(),
             protocol: ResolverProtocol::JsonSameHost,
+            interval_ms: 0,
         };
         let sites = vec![make(2, "high.example"), make(1, "low.example")];
         let health = ResolverHealth::default();
-        assert_eq!(health.pick(&sites).unwrap().base, "high.example");
+        assert_eq!(health.pick(&sites).unwrap().0.base, "high.example");
         // 把高优先级站降权，应改选低优先级。
         health.penalize("high.example", Duration::from_secs(300));
-        assert_eq!(health.pick(&sites).unwrap().base, "low.example");
+        assert_eq!(health.pick(&sites).unwrap().0.base, "low.example");
     }
 
     // 轮转公共构造器：同优先级站点的顺序即配置顺序，pick 按该顺序依次选中。
@@ -782,6 +785,7 @@ mod tests {
                 priority: 1,
                 base: base.to_string(),
                 protocol: ResolverProtocol::FormToken,
+            interval_ms: 0,
             })
             .collect()
     }
@@ -792,9 +796,9 @@ mod tests {
         use super::ResolverHealth;
         let sites = same_group_sites(&["a.example", "b.example"]);
         let health = ResolverHealth::default();
-        assert_eq!(health.pick(&sites).unwrap().base, "a.example");
-        assert_eq!(health.pick(&sites).unwrap().base, "b.example");
-        assert_eq!(health.pick(&sites).unwrap().base, "a.example");
+        assert_eq!(health.pick(&sites).unwrap().0.base, "a.example");
+        assert_eq!(health.pick(&sites).unwrap().0.base, "b.example");
+        assert_eq!(health.pick(&sites).unwrap().0.base, "a.example");
     }
 
     // 三个同级站：A→B→C→A，游标到末尾后归零。
@@ -804,7 +808,7 @@ mod tests {
         let sites = same_group_sites(&["a.example", "b.example", "c.example"]);
         let health = ResolverHealth::default();
         let chosen: Vec<String> = (0..4)
-            .map(|_| health.pick(&sites).unwrap().base)
+            .map(|_| health.pick(&sites).unwrap().0.base)
             .collect();
         assert_eq!(chosen, ["a.example", "b.example", "c.example", "a.example"]);
     }
@@ -816,9 +820,51 @@ mod tests {
         let sites = same_group_sites(&["a.example", "b.example", "c.example"]);
         let health = ResolverHealth::default();
         health.penalize("b.example", Duration::from_secs(300));
-        assert_eq!(health.pick(&sites).unwrap().base, "a.example");
-        assert_eq!(health.pick(&sites).unwrap().base, "c.example");
-        assert_eq!(health.pick(&sites).unwrap().base, "a.example");
+        assert_eq!(health.pick(&sites).unwrap().0.base, "a.example");
+        assert_eq!(health.pick(&sites).unwrap().0.base, "c.example");
+        assert_eq!(health.pick(&sites).unwrap().0.base, "a.example");
+    }
+
+    // 每站独立冷却：A 长冷却、B 短冷却，A 用过之后轮转自动跳过 A 选 B，不为 A 空等。
+    #[test]
+    fn health_pick_skips_site_in_cooldown() {
+        use super::ResolverHealth;
+        use crate::config::{ResolverProtocol, ResolverSite};
+        let make = |base: &str, interval_ms: u64| ResolverSite {
+            priority: 1,
+            base: base.to_string(),
+            protocol: ResolverProtocol::FormToken,
+            interval_ms,
+        };
+        let sites = vec![make("a.example", 60000), make("b.example", 0)];
+        let health = ResolverHealth::default();
+        assert_eq!(health.pick(&sites).unwrap().0.base, "a.example");
+        health.mark_resolved("a.example");
+        // A 处于 60s 冷却，B 无冷却 → 直接跳过 A 选 B，返回等待 0。
+        let (site, cooldown) = health.pick(&sites).unwrap();
+        assert_eq!(site.base, "b.example");
+        assert!(cooldown.is_zero());
+    }
+
+    // 全站冷却兜底：所有站都在冷却时返回等待最短的站 + 剩余冷却，不返回 0 等待。
+    #[test]
+    fn health_pick_falls_back_when_all_sites_cooling() {
+        use super::ResolverHealth;
+        use crate::config::{ResolverProtocol, ResolverSite};
+        let make = |base: &str, interval_ms: u64| ResolverSite {
+            priority: 1,
+            base: base.to_string(),
+            protocol: ResolverProtocol::FormToken,
+            interval_ms,
+        };
+        let sites = vec![make("a.example", 120), make("b.example", 20)];
+        let health = ResolverHealth::default();
+        health.mark_resolved("a.example");
+        health.mark_resolved("b.example");
+        let (site, cooldown) = health.pick(&sites).unwrap();
+        // b 的 20ms 冷却更短，先恢复；等待时间不应超过其 interval。
+        assert_eq!(site.base, "b.example");
+        assert!(cooldown > Duration::ZERO && cooldown <= Duration::from_millis(20));
     }
 
     // 全组惩罚兜底：保持原行为——仍返回最高优先级站点，保证至少尝试一次。
@@ -827,13 +873,13 @@ mod tests {
         use super::ResolverHealth;
         use crate::config::{ResolverProtocol, ResolverSite};
         let sites = vec![
-            ResolverSite { priority: 2, base: "high.example".to_string(), protocol: ResolverProtocol::JsonSameHost },
-            ResolverSite { priority: 1, base: "low.example".to_string(), protocol: ResolverProtocol::FormToken },
+            ResolverSite { priority: 2, base: "high.example".to_string(), protocol: ResolverProtocol::JsonSameHost, interval_ms: 0 },
+            ResolverSite { priority: 1, base: "low.example".to_string(), protocol: ResolverProtocol::FormToken, interval_ms: 0 },
         ];
         let health = ResolverHealth::default();
         health.penalize("high.example", Duration::from_secs(300));
         health.penalize("low.example", Duration::from_secs(300));
-        assert_eq!(health.pick(&sites).unwrap().base, "high.example");
+        assert_eq!(health.pick(&sites).unwrap().0.base, "high.example");
     }
 
     // 优先级组切换：高优先级被惩罚时转低优先级组，低组内按顺序轮转。
@@ -845,6 +891,7 @@ mod tests {
             priority,
             base: base.to_string(),
             protocol: if priority == 2 { ResolverProtocol::JsonSameHost } else { ResolverProtocol::FormToken },
+            interval_ms: 0,
         };
         let sites = vec![
             make(2, "high.example"),
@@ -853,9 +900,9 @@ mod tests {
         ];
         let health = ResolverHealth::default();
         health.penalize("high.example", Duration::from_secs(300));
-        assert_eq!(health.pick(&sites).unwrap().base, "low-a.example");
-        assert_eq!(health.pick(&sites).unwrap().base, "low-b.example");
-        assert_eq!(health.pick(&sites).unwrap().base, "low-a.example");
+        assert_eq!(health.pick(&sites).unwrap().0.base, "low-a.example");
+        assert_eq!(health.pick(&sites).unwrap().0.base, "low-b.example");
+        assert_eq!(health.pick(&sites).unwrap().0.base, "low-a.example");
     }
 
     // URL 编码：保留安全字符，编码特殊字符。
