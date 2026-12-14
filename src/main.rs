@@ -7,7 +7,8 @@ mod logging;
 mod runtime;
 mod tasks;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use local_download_telegram_files::api;
 use local_download_telegram_files::config::Config;
 use runtime::AppState;
 
@@ -18,6 +19,16 @@ async fn main() -> Result<()> {
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "日志系统就绪");
 
     let config = Config::load()?;
+
+    // 重启窗口内发出的状态回复不能永久留在群里：用配置里的 base + 一个轻量 reqwest client
+    // 恢复未过期的定时删除（不引入新依赖，client 只用于启动恢复的删除任务）。
+    let recover_client = reqwest::Client::builder()
+        .timeout(config.client_timeout)
+        .connect_timeout(config.client_connect_timeout)
+        .build()
+        .context("构造待删消息恢复 client 失败")?;
+    api::recover_ephemeral_deletes(&recover_client, &config.base);
+
     tracing::info!(
         download_dir = ?config.download_dir,
         delete_after = config.delete_after,

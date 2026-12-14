@@ -3,14 +3,42 @@
 // 思路：每个方法对应一个 Bot API 端点，统一用 rustls 的 reqwest client，统一解析 ok 字段与错误体。
 
 use anyhow::{anyhow, Context, Result};
+use crate::pending_deletes::{now_unix_secs, PendingDelete, PendingDeleteStore};
 use serde_json::{json, Value};
 
 // 状态回复的存活时长：30 秒后自动删除，避免群里堆积机器人状态消息。
 const STATUS_REPLY_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const STATUS_REPLY_TTL_SECS: i64 = 30;
+
+// 状态回复的统一删除任务：正常 30s 定时与重启恢复都走这里，保证删除后从待删清单移除。
+// 需求意图：删除成功/失败（消息已不存在）都要清掉清单条目，否则重启恢复会反复尝试；
+//           spawn 的生命周期由 tokio runtime 持有，bot 关闭时任务随之取消，无需额外句柄。
+fn spawn_ephemeral_delete(
+    client: &reqwest::Client,
+    base: &str,
+    store: &'static PendingDeleteStore,
+    chat_id: i64,
+    message_id: i64,
+    delay: std::time::Duration,
+) {
+    let client = client.clone();
+    let base = base.to_string();
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        match delete_message(&client, &base, chat_id, message_id).await {
+            Ok(()) => tracing::info!(message_id, "状态回复已自动销毁"),
+            Err(err) => tracing::warn!(message_id, error = %err, "状态回复自动销毁失败"),
+        }
+        // 不论成功失败都移除：消息已被用户手删时无需在重启后继续尝试。
+        if let Err(err) = store.remove(chat_id, message_id) {
+            tracing::warn!(message_id, error = %err, "移除待删状态回复记录失败");
+        }
+    });
+}
 
 // 发送一条"会自毁"的状态回复：发出后 30 秒自动删除该消息。
 // 需求：每个转发文件都有状态反馈，但不想让群聊里堆积这些临时消息。
-// 思路：sendMessage 拿到新消息 id → spawn 延时任务调 deleteMessage 删除它；
+// 思路：sendMessage 拿到新消息 id → 登记到持久化清单 → spawn 延时任务调 deleteMessage 删除它；
 //       删除失败只告警（例如用户提前手删），不影响主流程。
 pub async fn send_ephemeral_status(
     client: &reqwest::Client,
@@ -20,16 +48,44 @@ pub async fn send_ephemeral_status(
     text: &str,
 ) -> Result<()> {
     let message_id = send_message(client, base, chat_id, text, reply_to).await?;
-    let client = client.clone();
-    let base = base.to_string();
-    tokio::spawn(async move {
-        tokio::time::sleep(STATUS_REPLY_TTL).await;
-        match delete_message(&client, &base, chat_id, message_id).await {
-            Ok(()) => tracing::info!(message_id, "状态回复已自动销毁"),
-            Err(err) => tracing::warn!(message_id, error = %err, "状态回复自动销毁失败"),
-        }
-    });
+    let store = PendingDeleteStore::global();
+    let delete_at = now_unix_secs() + STATUS_REPLY_TTL_SECS;
+    if let Err(err) = store.add(PendingDelete { chat_id, message_id, delete_at }) {
+        tracing::warn!(message_id, error = %err, "登记待删状态回复失败");
+    }
+    spawn_ephemeral_delete(client, base, store, chat_id, message_id, STATUS_REPLY_TTL);
     Ok(())
+}
+
+// 启动时恢复未过期的待删消息：按各自 delete_at 剩余时间 spawn 删除任务。
+// 需求意图：重启窗口内发出的状态回复不能因为进程退出而永久留在群里；
+//           已过期条目由 store.load() 过滤掉，这里只处理未来到期的记录。
+pub fn recover_ephemeral_deletes(client: &reqwest::Client, base: &str) {
+    let store = PendingDeleteStore::global();
+    let entries = match store.load() {
+        Ok(entries) => entries,
+        Err(err) => {
+            tracing::warn!(error = %err, "加载待删状态回复清单失败，跳过恢复");
+            return;
+        }
+    };
+    let now = now_unix_secs();
+    for entry in entries {
+        let remaining = (entry.delete_at - now).max(0) as u64;
+        tracing::info!(
+            message_id = entry.message_id,
+            remaining_secs = remaining,
+            "恢复待删状态回复"
+        );
+        spawn_ephemeral_delete(
+            client,
+            base,
+            store,
+            entry.chat_id,
+            entry.message_id,
+            std::time::Duration::from_secs(remaining),
+        );
+    }
 }
 
 // 调 getUpdates 长轮询。
