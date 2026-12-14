@@ -36,7 +36,22 @@ where
 
 // 初始化日志系统，返回 WorkerGuard（调用方必须持有到程序结束）。
 pub fn init_logging() -> tracing_appender::non_blocking::WorkerGuard {
-    let file_appender = tracing_appender::rolling::daily("logs", "tg-dl.jsonl");
+    // 日志在 Config::load() 之前初始化，这里先加载 .env 才能读到 LOG_NAME（dotenvy 幂等）。
+    let _ = dotenvy::dotenv();
+    let log_name = std::env::var("LOG_NAME")
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_NAME").to_string());
+    // 用 Builder 让扩展名真的是 .jsonl（daily() 会把日期追在最后，扩展名变成 .日期）；
+    // filename_prefix=名称 / filename_suffix=jsonl → 生成 <名称>.<日期>.jsonl，编辑器按 *.jsonl 能识别。
+    // max_log_files(14)：只留最近 14 天，避免日志无限堆积。
+    let file_appender = tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix(&log_name)
+        .filename_suffix("jsonl")
+        .max_log_files(14)
+        .build("logs")
+        .expect("初始化日志滚动文件失败");
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::registry()

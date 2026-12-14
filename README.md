@@ -150,14 +150,16 @@ bash build.sh test
 
 ## 日志（0.2.0）
 
-结构化 JSONL 日志（tracing）：控制台 + `logs/tg-dl.jsonl.日期` 按天滚动、非阻塞写盘，
+结构化 JSONL 日志（tracing）：控制台 + `logs/<包名>.<日期>.jsonl` 按天滚动、非阻塞写盘，
 每行一条 JSON，控制台和文件同一格式，可直接用 `jq` 解析。
+文件名前缀默认为项目包名（`local-download-telegram-files`），可用环境变量 `LOG_NAME` 覆盖；
+扩展名固定为 `.jsonl`，只保留最近 14 天。日期后缀按 UTC 当天。
 
 ```bash
-# 日期后缀按 UTC 当天（与 tracing_appender rolling 一致），例如 2026-12-14
-tail -f logs/tg-dl.jsonl.2026-12-14 | jq -C .
+# 例如包名默认、UTC 日期 2026-12-14
+tail -f logs/local-download-telegram-files.2026-12-14.jsonl | jq -C .
 # 不想记日期可用通配符
-tail -f logs/tg-dl.jsonl.* | jq -C .
+tail -f logs/*.jsonl | jq -C .
 ```
 
 每个下载任务带 `message_id` / `unique_id` 的 Span，日志可按任务过滤。
