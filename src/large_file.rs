@@ -462,12 +462,14 @@ pub async fn download(
     client: &reqwest::Client,
     api_base: &str,
     file_id: &str,
+    unique_id: &str,
     message_id: i64,
     public_username: &str,
     resolver_sites: &[ResolverSite],
     health: &ResolverHealth,
     coordinator: &DownloadCoordinator,
     proxy_url: &str,
+    download_dir: &Path,
     save_path: &Path,
     _resume: bool,
 ) -> AnyResult<DownloadOutcome> {
@@ -497,7 +499,8 @@ pub async fn download(
                         proxy_url,
                         &cached.url,
                         save_path,
-                        message_id,
+                        unique_id,
+                        download_dir,
                         "cached",
                         cached.size,
                         "resolver",
@@ -522,7 +525,8 @@ pub async fn download(
                         proxy_url,
                         &partial.url,
                         save_path,
-                        message_id,
+                        unique_id,
+                        download_dir,
                         "partial",
                         partial.size,
                         "resolver",
@@ -611,7 +615,8 @@ pub async fn download(
                         proxy_url,
                         &direct,
                         save_path,
-                        message_id,
+                        unique_id,
+                        download_dir,
                         &base,
                         expected_size,
                         "resolver",
@@ -652,7 +657,8 @@ pub async fn download(
                                                 proxy_url,
                                                 &direct,
                                                 save_path,
-                                                message_id,
+                                                unique_id,
+                                                download_dir,
                                                 &base,
                                                 expected_size,
                                                 "resolver",
@@ -731,7 +737,8 @@ async fn download_via_curl_blocking(
     proxy_url: &str,
     direct_url: &str,
     save_path: &Path,
-    _message_id: i64,
+    unique_id: &str,
+    download_dir: &Path,
     site: &str,
     expected_size: Option<u64>,
     // 以下仅用于日志收敛：把外层的 channel/priority/cache/expire_at 传进来，
@@ -747,10 +754,10 @@ async fn download_via_curl_blocking(
     let owned_url = direct_url.to_string();
     let owned_save_path = save_path.to_path_buf();
     let owned_site = site.to_string();
-    // 直链落盘：拿到真实直链后写到下载文件旁的 .url 文件，供手动续传/复制。
+    // 直链落盘：集中到 downloads/url/<unique_id>.url，写前顺带清理过期文件。
     // 需求：完整 URL（含 token）不进日志，手动复制改看 .url 文件；失败也不删（保留供续传）。
     // 覆盖写：每次拿到新直链都更新；写失败只告警不中断下载（诊断增强不影响业务）。
-    write_direct_url_file(save_path, direct_url);
+    write_direct_url_file(download_dir, unique_id, direct_url);
     // url_host 只取直链主机（不带 token/签名），供日志按站统计。
     let url_host = extract_url_host(direct_url);
     // 开始尝试：合并原"解析通道成功/解析出直链/curl 开始下载"三条流水账为一条语义事件。
@@ -960,16 +967,49 @@ fn part_file_size(part_path: &Path) -> Option<u64> {
     std::fs::metadata(part_path).ok().map(|meta| meta.len())
 }
 
-// 下载文件的 .part 路径与最终文件名同目录，便于 rename 提交。
-// 直链旁路文件：与下载文件同目录、同文件名加 .url 后缀（例 movie.zip → movie.zip.url）。
-// 需求：完整直链（含 token/签名）不进常规日志，手动续传/复制时直接看这个文件；
-//       内容只有 URL 一行，覆盖写；失败不清空（保留供续传），写失败只告警不中断下载。
-fn direct_url_path_for(save_path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.url", save_path.to_string_lossy()))
+// 直链旁路目录：下载根目录下的 url/ 子目录，集中存放便于查找。
+fn url_dir(download_dir: &Path) -> PathBuf {
+    download_dir.join("url")
 }
 
-fn write_direct_url_file(save_path: &Path, direct_url: &str) {
-    let url_path = direct_url_path_for(save_path);
+// 直链旁路文件：url/<file_unique_id>.url（稳定、不撞名，不同来源同名文件也独立）。
+fn direct_url_path(download_dir: &Path, unique_id: &str) -> PathBuf {
+    url_dir(download_dir).join(format!("{}.url", unique_id))
+}
+
+// 清理过期直链文件：读每个 .url 的 URL，从 URL 自身时间戳取 expire_at；已过期的删除。
+// 需求：直链有寿命（通常2h），过期链接留着没用还会误导手动续传，写新直链时顺带清理。
+fn cleanup_expired_urls(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let now = now_unix_secs() as i64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("url") {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else { continue };
+        let url = content.trim();
+        // 取不到过期时间的保留（无法判定不删，避免误删有效链接）。
+        if let Some(expire_at) = extract_expire_at(url, None) {
+            if expire_at <= now {
+                if let Err(err) = std::fs::remove_file(&path) {
+                    tracing::warn!(?path, error = %err, "删除过期直链文件失败");
+                } else {
+                    tracing::debug!(?path, "已清理过期直链文件");
+                }
+            }
+        }
+    }
+}
+
+fn write_direct_url_file(download_dir: &Path, unique_id: &str, direct_url: &str) {
+    let dir = url_dir(download_dir);
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        tracing::warn!(?dir, error = %err, "创建直链目录失败");
+        return;
+    }
+    cleanup_expired_urls(&dir);
+    let url_path = direct_url_path(download_dir, unique_id);
     if let Err(err) = std::fs::write(&url_path, format!("{}\n", direct_url)) {
         // URL 绝不进日志（含 token），只记路径与错误，绝不记 URL 内容。
         tracing::warn!(?url_path, error = %err, "写直链 .url 文件失败");
@@ -1055,7 +1095,7 @@ mod tests {
     // 直链落盘：路径是 save_path 同目录同文件名 + .url；内容仅 URL 一行；覆盖写。
     // 需求：手动续传/复制时直接看 .url，不依赖日志（URL 含 token 不进常规日志）。
     #[test]
-    fn direct_url_file_is_written_beside_save_path_and_overwritten() {
+    fn direct_url_file_is_written_in_url_dir_and_overwritten() {
         let root = std::env::temp_dir().join(format!(
             "tg-dl-url-file-test-{}-{}",
             std::process::id(),
@@ -1064,18 +1104,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("创建临时目录失败");
 
-        let save_path = root.join("protected.zip");
-        let url_path = direct_url_path_for(&save_path);
-        assert_eq!(url_path, root.join("protected.zip.url"));
+        let unique_id = "AgADTestUniqueId";
+        let url_path = direct_url_path(&root, unique_id);
+        assert_eq!(url_path, root.join("url").join(format!("{}.url", unique_id)));
 
         let first_url = "https://dl.example/file?token=SECRET_ONE_-";
-        write_direct_url_file(&save_path, first_url);
+        write_direct_url_file(&root, unique_id, first_url);
         let content = std::fs::read_to_string(&url_path).expect(".url 文件应存在");
         assert_eq!(content.trim_end(), first_url, "内容应只有直链一行");
         assert_eq!(content.lines().count(), 1, "不应有多余行");
 
         let second_url = "https://dl.example/file?token=SECRET_TWO_-";
-        write_direct_url_file(&save_path, second_url);
+        write_direct_url_file(&root, unique_id, second_url);
         let content = std::fs::read_to_string(&url_path).expect(".url 文件应仍存在");
         assert_eq!(content.trim_end(), second_url, "覆盖写应更新为最新直链");
 

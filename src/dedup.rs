@@ -22,6 +22,8 @@ pub struct PendingTask {
     pub file_id: String,
     pub file_unique_id: String,
     pub message_id: i64,
+    // 群 id：恢复任务据此删消息/发状态回复；None=旧记录无此字段（恢复时不删不回，兼容）。
+    pub chat_id: Option<i64>,
     pub name: String,
     pub save_path: String,
 }
@@ -154,6 +156,7 @@ fn parse_pending(value: &Value) -> Option<PendingTask> {
         file_id: value.get("file_id")?.as_str()?.to_string(),
         file_unique_id: value.get("file_unique_id")?.as_str()?.to_string(),
         message_id: value.get("message_id")?.as_i64()?,
+        chat_id: value.get("chat_id").and_then(Value::as_i64),
         name: value.get("name")?.as_str()?.to_string(),
         save_path: value.get("save_path")?.as_str()?.to_string(),
     })
@@ -232,6 +235,7 @@ fn save_state(
             "file_id": task.file_id,
             "file_unique_id": task.file_unique_id,
             "message_id": task.message_id,
+            "chat_id": task.chat_id,
             "name": task.name,
             "save_path": task.save_path,
         }));
@@ -526,6 +530,7 @@ mod tests {
             file_id: "FID1".to_string(),
             file_unique_id: uid.to_string(),
             message_id: 36,
+            chat_id: Some(-1001234567890),
             name: "a.zip".to_string(),
             save_path: "downloads/a.zip".to_string(),
         }

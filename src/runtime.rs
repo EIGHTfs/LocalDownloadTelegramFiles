@@ -93,6 +93,7 @@ pub fn recover(state: &AppState) {
         }
         let save_path = PathBuf::from(&task.save_path);
         tracing::debug!(?save_path, "恢复下载任务");
+        let recover_chat_id = task.chat_id; // 先取出（task 随后被 move 进 spawn_task）
         tasks::spawn_task(
             state.client.clone(),
             state.config.clone(),
@@ -101,7 +102,7 @@ pub fn recover(state: &AppState) {
             task,
             save_path,
             true, // 恢复即续传
-            None, // 恢复不删消息（消息可能还在群里）
+            recover_chat_id, // 恢复完成也按原群删消息/发状态回复；旧记录无 chat_id 则为 None
         );
     }
     // .part 兜底告警：推不出 message_id，无法自动换站，提示人工处理。
@@ -245,6 +246,7 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
         file_id: meta.file_id.clone(),
         file_unique_id: meta.file_unique_id.clone(),
         message_id,
+        chat_id: Some(chat_id), // 记录来源群，恢复完成时据此删消息/发回复
         name: meta.name.clone(),
         save_path: save_path.to_string_lossy().to_string(),
     };
