@@ -100,7 +100,12 @@ bash build.sh test
 - 发送者取自转发的 `forward_origin.sender_user`（官方原文 "The message was originally sent by a known user"），
   兜底本群直接发送消息的 `from` 字段；隐藏转发只有 `sender_user_name`（官方原文 "Name of the user that sent the message originally"），无 id（模板中 `{sender_id}` 为 0）
 
-## 画质说明（重要限制）
+## 画质与文件大小说明（重要限制）
+
+**Bot API 拿到的是 Telegram 服务器上的原文件，不是客户端显示的压缩版。**
+实测中客户端显示的大小可能明显小于 Bot API 的 `file_size`，超过 20MB 上限时只能走解析站。
+客户端显示的是它本地压缩/流式版本，Bot API 拿不到。
+日志里的 `size_hint=Some(N)` 是 Bot API 视角的真实字节数，可用于判断为什么某个文件走解析通道。
 
 **视频按"转发到群里时的那份画质"下载，无法取回原始最高画质。**
 
@@ -144,6 +149,12 @@ bash build.sh test
 - 错误工厂分类（429 限流 / 5xx 站点故障 / curl18 传输中断 / 确定性失败 / 未知），
   按类别决定降权时长（15min/5min/1min）与是否换站；确定性失败不降权
 - 复合错误按严重度取最高（429 > 5xx > curl18 > 404）；字节数里的 500/503 不会误判为 HTTP 码
+
+## 状态回复（0.2.3）
+
+每个转发的文件都会收到 bot 的回复并挂在原消息下：📥 已添加下载 / ⏭️ 跳过重复 /
+✅ 已完成下载 / 下载失败提示；`/mychatid` 的回复也一样。
+这些临时回复 **30 秒后自动销毁**，群里不留垃圾消息。
 
 ## 目录结构
 

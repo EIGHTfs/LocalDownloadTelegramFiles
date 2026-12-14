@@ -41,7 +41,7 @@ pub fn spawn_task(
                 } else {
                     format!("下载失败，消息已保留待重试: {}", task.name)
                 };
-                if let Err(err) = api::send_message(&client, &config.base, chat_id, &reply, Some(task.message_id)).await {
+                if let Err(err) = api::send_ephemeral_status(&client, &config.base, chat_id, Some(task.message_id), &reply).await {
                     tracing::warn!(error = %err, "发送下载状态回复失败");
                 }
                 if config.delete_after && downloaded && coordinator.is_done(&task.file_unique_id) {

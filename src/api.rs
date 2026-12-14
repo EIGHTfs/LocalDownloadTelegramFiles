@@ -5,6 +5,32 @@
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 
+// 状态回复的存活时长：30 秒后自动删除，避免群里堆积机器人状态消息。
+const STATUS_REPLY_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+// 发送一条"会自毁"的状态回复：发出后 30 秒自动删除该消息。
+// 需求：每个转发文件都有状态反馈，但不想让群聊里堆积这些临时消息。
+// 思路：sendMessage 拿到新消息 id → spawn 延时任务调 deleteMessage 删除它；
+//       删除失败只告警（例如用户提前手删），不影响主流程。
+pub async fn send_ephemeral_status(
+    client: &reqwest::Client,
+    base: &str,
+    chat_id: i64,
+    reply_to: Option<i64>,
+    text: &str,
+) -> Result<()> {
+    let message_id = send_message(client, base, chat_id, text, reply_to).await?;
+    let client = client.clone();
+    let base = base.to_string();
+    tokio::spawn(async move {
+        tokio::time::sleep(STATUS_REPLY_TTL).await;
+        if let Err(err) = delete_message(&client, &base, chat_id, message_id).await {
+            tracing::warn!(message_id, error = %err, "状态回复自动销毁失败");
+        }
+    });
+    Ok(())
+}
+
 // 调 getUpdates 长轮询。
 // 需求：拿到新消息且不重复处理。
 // 思路：传 offset/timeout，并限定只要 message 类更新，降低无关负载；
@@ -105,7 +131,7 @@ pub async fn send_message(
     chat_id: i64,
     text: &str,
     reply_to: Option<i64>,
-) -> Result<()> {
+) -> Result<i64> {
     let url = format!("{}/sendMessage", base);
     let mut body = json!({ "chat_id": chat_id, "text": text });
     if let Some(message_id) = reply_to {
@@ -122,7 +148,12 @@ pub async fn send_message(
     if parsed.get("ok") != Some(&Value::Bool(true)) {
         return Err(anyhow!("sendMessage 返回错误: {}", body));
     }
-    Ok(())
+    // 返回新消息的 id，供调用方安排定时删除（状态回复 30s 自毁）。
+    parsed
+        .get("result")
+        .and_then(|r| r.get("message_id"))
+        .and_then(Value::as_i64)
+        .context("sendMessage 响应缺少 message_id")
 }
 
 // 删除一条消息。

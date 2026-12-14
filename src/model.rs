@@ -10,4 +10,7 @@ pub struct FileMeta {
     pub file_id: String,
     pub file_unique_id: String,
     pub name: String,
+    // Bot API 视角的文件字节数（服务器原文件），与客户端显示的压缩版大小可能不同。
+    // 需求：客户端显示 14MB 但 getFile 报 too big 时，需要知道服务端真实大小来定位。
+    pub file_size: Option<u64>,
 }

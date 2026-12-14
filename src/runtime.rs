@@ -143,7 +143,7 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
             let base = state.config.base.clone();
             tokio::spawn(
                 async move {
-                    if let Err(err) = api::send_message(&client, &base, chat_id, &reply, None).await {
+                    if let Err(err) = api::send_ephemeral_status(&client, &base, chat_id, None, &reply).await {
                         tracing::warn!(error = %err, "回复 /mychatid 失败");
                     }
                 }
@@ -216,7 +216,7 @@ fn spawn_status_reply(state: &AppState, chat_id: i64, message_id: i64, text: Str
     let base = state.config.base.clone();
     tokio::spawn(
         async move {
-            if let Err(err) = api::send_message(&client, &base, chat_id, &text, Some(message_id)).await {
+            if let Err(err) = api::send_ephemeral_status(&client, &base, chat_id, Some(message_id), &text).await {
                 tracing::warn!(error = %err, "发送状态回复失败");
             }
         }

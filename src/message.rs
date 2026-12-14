@@ -44,10 +44,14 @@ pub fn extract_file_meta(message: &Value) -> Option<FileMeta> {
             .unwrap_or_else(|| {
                 format!("{}_{}", kind, &file_unique_id[..file_unique_id.len().min(12)])
             });
+        // Bot API 视角的文件大小：视频/文档节点里有 file_size，photo 没有。
+        // 需求：客户端显示的压缩版大小可能远小于服务器端原文件，记录它以解释 too big。
+        let file_size = file_node.get("file_size").and_then(Value::as_u64);
         return Some(FileMeta {
             file_id,
             file_unique_id,
             name,
+            file_size,
         });
     }
     None
