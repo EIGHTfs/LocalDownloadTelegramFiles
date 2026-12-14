@@ -383,7 +383,13 @@ pub async fn download(
                         message_id,
                         "下载路径"
                     );
-                    match download_via_curl_blocking(proxy_url, &cached.url, save_path).await {
+                    match download_via_curl_blocking(
+                        proxy_url,
+                        &cached.url,
+                        save_path,
+                        message_id,
+                        "cached",
+                    ).await {
                         Ok(bytes_written) => {
                             return Ok(DownloadOutcome::Downloaded(bytes_written));
                         }
@@ -402,7 +408,13 @@ pub async fn download(
                         partial_bytes = partial.partial_bytes,
                         "下载路径"
                     );
-                    match download_via_curl_blocking(proxy_url, &partial.url, save_path).await {
+                    match download_via_curl_blocking(
+                        proxy_url,
+                        &partial.url,
+                        save_path,
+                        message_id,
+                        "partial",
+                    ).await {
                         Ok(bytes_written) => {
                             return Ok(DownloadOutcome::Downloaded(bytes_written));
                         }
@@ -450,7 +462,13 @@ pub async fn download(
                         "解析出直链 url={}",
                         direct
                     );
-                    match download_via_curl_blocking(proxy_url, &direct, save_path).await {
+                    match download_via_curl_blocking(
+                        proxy_url,
+                        &direct,
+                        save_path,
+                        message_id,
+                        &base,
+                    ).await {
                         Ok(bytes_written) => {
                             // 解析成功且下载完成：把直链与过期时刻存进缓存，下次同文件直接复用。
                             coordinator.save_link(cache_key, direct.clone(), expire_at);
@@ -504,15 +522,70 @@ async fn download_via_curl_blocking(
     proxy_url: &str,
     direct_url: &str,
     save_path: &Path,
+    message_id: i64,
+    site: &str,
 ) -> AnyResult<usize> {
     let owned_proxy = proxy_url.to_string();
     let owned_url = direct_url.to_string();
     let owned_save_path = save_path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    let owned_site = site.to_string();
+    // url_host 只取直链主机（不带 token/签名），供日志按站统计。
+    let url_host = extract_url_host(direct_url);
+    tracing::info!(
+        message_id,
+        site = %owned_site,
+        url_host = %url_host,
+        "curl 开始下载"
+    );
+    // 计时起点紧贴 spawn_blocking：只覆盖 curl 子进程执行，不含解析/间隔/换站等待。
+    let started_at = Instant::now();
+    let outcome = tokio::task::spawn_blocking(move || {
         curl_download(&owned_proxy, &owned_url, &owned_save_path)
     })
     .await
-    .context("curl 阻塞任务被取消")?
+    .context("curl 阻塞任务被取消")?;
+    let duration_ms = started_at.elapsed().as_millis() as u64;
+    match &outcome {
+        Ok(bytes_written) => {
+            let speed_mbps = transfer_speed_mbps(*bytes_written, duration_ms);
+            tracing::info!(
+                message_id,
+                site = %owned_site,
+                url_host = %url_host,
+                size_bytes = *bytes_written,
+                duration_ms,
+                speed_mbps,
+                "curl 下载完成"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                message_id,
+                site = %owned_site,
+                url_host = %url_host,
+                duration_ms,
+                error = %err,
+                "curl 下载失败"
+            );
+        }
+    }
+    outcome
+}
+
+// 从直链提取主机部分：日志只记 host，避免把带签名的完整 URL 写进统计日志。
+fn extract_url_host(url: &str) -> String {
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let host = after_scheme.split('/').next().unwrap_or(after_scheme);
+    let host = host.split('@').last().unwrap_or(host);
+    host.split(':').next().unwrap_or(host).to_string()
+}
+
+// MB/s = 字节数 / 秒；耗时为 0 时避免除零，按 0 记。
+fn transfer_speed_mbps(size_bytes: usize, duration_ms: u64) -> f64 {
+    if duration_ms == 0 {
+        return 0.0;
+    }
+    size_bytes as f64 / (duration_ms as f64 / 1000.0) / (1024.0 * 1024.0)
 }
 
 // 下载直链：委托给 curl 完成，传输中断时从 .part 断点续传而非从头下。
@@ -822,6 +895,23 @@ mod tests {
     fn extract_expire_at_returns_none_without_hints() {
         assert_eq!(extract_expire_at("http://dl/file", None), None);
         assert_eq!(extract_expire_at("http://dl/file?expires=abc", Some("{}")), None);
+    }
+
+    // 日志主机提取：去掉 scheme、端口、用户信息，避免把签名 URL 写进统计日志。
+    #[test]
+    fn url_host_extraction_strips_credentials_and_port() {
+        assert_eq!(
+            super::extract_url_host("https://user:secret@cdn.example.com:8443/file?token=abc"),
+            "cdn.example.com"
+        );
+        assert_eq!(super::extract_url_host("http://mirror.test/a/b"), "mirror.test");
+    }
+
+    // 速度计算：按 MiB/s；0 毫秒不除零。
+    #[test]
+    fn transfer_speed_mbps_handles_zero_duration() {
+        assert_eq!(super::transfer_speed_mbps(1024 * 1024, 1000), 1.0);
+        assert_eq!(super::transfer_speed_mbps(999, 0), 0.0);
     }
 
     // 传输错误分类：只有 curl18/56 能从断点续传，22(含 5xx) 必须立即换站。
