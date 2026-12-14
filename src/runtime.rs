@@ -1,12 +1,13 @@
 // 运行时模块：共享状态 + 启动恢复 + 长轮询主循环。
 // 需求：把编排逻辑从 main.rs 拆出；主循环只负责收消息/过滤/派发，不碰下载细节。
 // 思路：AppState 持 Arc 包装的共享组件；recover 扫描未完成 tasks 并发续传；
-//       run_loop 用 offset 推进，命令处理在白名单之前（未授权群也能查自己的 id）。
+//       run_loop 用 offset 推进；/mychatid 在白名单之前（未授权群也能查 id），
+//       /switch 在白名单之后、文件处理之前（只有白名单群能切换开关）。
 
 use crate::tasks;
-use local_download_telegram_files::{api, dedup, large_file, message};
+use local_download_telegram_files::{api, dedup, large_file, message, switches};
 use local_download_telegram_files::config::Config;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +20,8 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub coordinator: Arc<dedup::DownloadCoordinator>,
     pub health: Arc<large_file::ResolverHealth>,
+    // 按群自动下载开关：默认关闭，白名单群需管理员 /switch on 才下载。
+    pub switches: Arc<switches::SwitchStore>,
 }
 
 impl AppState {
@@ -28,12 +31,14 @@ impl AppState {
         config: Config,
         coordinator: dedup::DownloadCoordinator,
         health: large_file::ResolverHealth,
+        switch_store: switches::SwitchStore,
     ) -> Self {
         Self {
             client: Arc::new(client),
             config: Arc::new(config),
             coordinator: Arc::new(coordinator),
             health: Arc::new(health),
+            switches: Arc::new(switch_store),
         }
     }
 
@@ -53,7 +58,19 @@ impl AppState {
             .map_err(|err| anyhow::anyhow!("构建 HTTP 客户端失败: {}", err))?;
         let coordinator = dedup::DownloadCoordinator::new(&config.download_dir);
         let health = large_file::ResolverHealth::default();
-        Ok(Self::new(client, config, coordinator, health))
+        // 开关状态文件放在配置目录（默认 ./config，可用 SWITCHES_CONFIG_DIR 覆盖）。
+        // 需求：默认关闭，坏文件容错为空表，故 load 的 Err 只告警不阻断启动。
+        let switch_config_dir = PathBuf::from(
+            std::env::var("SWITCHES_CONFIG_DIR")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "config".to_string()),
+        );
+        let switch_store = switches::SwitchStore::new(&switch_config_dir);
+        if let Err(err) = switch_store.load() {
+            tracing::warn!(error = %err, "加载按群开关失败，按空表处理");
+        }
+        Ok(Self::new(client, config, coordinator, health, switch_store))
     }
 }
 
@@ -127,8 +144,10 @@ pub async fn run_loop(state: AppState) {
     }
 }
 
-// 处理单条消息：命令 → 白名单 → 文件任务派发。
-// 需求：命令先于白名单，未授权群也能查 id；返回是否派发了下载任务。
+// 处理单条消息：/mychatid → 白名单 → /switch → 开关判断 → 文件任务派发。
+// 需求：/mychatid 在白名单之前（未授权群也能查 id）；/switch 在白名单之后
+//       （只有白名单群能切换，避免乱拉 bot 的群改状态），且都先于文件处理。
+//       返回是否派发了下载任务。
 fn handle_message(state: &AppState, msg: &Value) -> bool {
     let Some((chat_id, message_id)) = tasks::message_identity(msg) else {
         return false;
@@ -158,9 +177,44 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
         tracing::debug!(chat_id, "群不在白名单，跳过");
         return false;
     }
+
+    // /switch 指令：仅白名单群可用，且必须在文件处理之前。
+    // 需求：默认关闭——白名单群也要管理员 /switch on 才会下载。
+    // 思路：指令需异步调 getChatMember 校验管理员，spawn 异步任务，同步主循环不等待。
+    if let Some(text) = msg.get("text").and_then(|v| v.as_str()) {
+        let first_token = text.split_whitespace().next().unwrap_or("");
+        let command = first_token.split('@').next().unwrap_or("");
+        if command == "/switch" {
+            let owned_msg = msg.clone();
+            let client = state.client.clone();
+            let base = state.config.base.clone();
+            let switch_store = state.switches.clone();
+            tokio::spawn(
+                async move {
+                    if let Err(err) =
+                        handle_switch_command(&client, &base, &switch_store, &owned_msg, chat_id, message_id).await
+                    {
+                        tracing::warn!(error = %err, "处理 /switch 指令失败");
+                    }
+                }
+                .instrument(tracing::info_span!("switch_command", chat_id, message_id)),
+            );
+            return false;
+        }
+    }
+
     let Some(meta) = message::extract_file_meta(msg) else {
         return false;
     };
+
+    // 按群开关：默认关闭——未 /switch on 的白名单群不下载、不删消息，只回 ephemeral 提示。
+    // 需求：关闭期间的消息不补处理（不回溯），直接跳过。
+    if !state.switches.is_on(chat_id) {
+        tracing::info!(chat_id, "自动下载已关闭，跳过文件消息");
+        spawn_status_reply(state, chat_id, message_id, "自动下载已关闭，已跳过".to_string());
+        return false;
+    }
+
     tracing::info!(
         file = %meta.name,
         unique_id = %meta.file_unique_id,
@@ -222,4 +276,98 @@ fn spawn_status_reply(state: &AppState, chat_id: i64, message_id: i64, text: Str
         }
         .instrument(tracing::info_span!("status_reply", chat_id, message_id)),
     );
+}
+
+// 处理 /switch 指令：解析动作、校验管理员、改状态、回 ephemeral 状态消息。
+// 需求：仅管理员可 on/off 切换；查询不要求管理员（任何人可查当前状态）。
+// 思路：on/off 先 getChatMember 校验发送者 status，再 set 原子落盘，
+//       所有回复统一走 api::send_ephemeral_status（30 秒自毁）。
+async fn handle_switch_command(
+    client: &reqwest::Client,
+    base: &str,
+    switch_store: &switches::SwitchStore,
+    msg: &Value,
+    chat_id: i64,
+    message_id: i64,
+) -> anyhow::Result<()> {
+    let text = msg.get("text").and_then(Value::as_str).unwrap_or("");
+    let action = text.split_whitespace().nth(1).map(str::trim).unwrap_or("");
+
+    // 查询：返回当前状态，默认关闭要在文案里点明。
+    if action.is_empty() {
+        let enabled = switch_store.is_on(chat_id);
+        let reply = if enabled {
+            "本群自动下载：开启"
+        } else {
+            "本群自动下载：关闭（默认）"
+        };
+        api::send_ephemeral_status(client, base, chat_id, Some(message_id), reply).await?;
+        return Ok(());
+    }
+    if action != "on" && action != "off" {
+        api::send_ephemeral_status(
+            client,
+            base,
+            chat_id,
+            Some(message_id),
+            "用法：/switch on｜/switch off｜/switch（查询）",
+        )
+        .await?;
+        return Ok(());
+    }
+
+    // 切换：发送者身份从 message.from.id 取——chat_id 是群 id，不能当发送者。
+    let Some(sender_id) = msg
+        .get("from")
+        .and_then(|user| user.get("id"))
+        .and_then(Value::as_i64)
+    else {
+        api::send_ephemeral_status(client, base, chat_id, Some(message_id), "无法识别发送者，切换失败").await?;
+        return Ok(());
+    };
+    let is_admin = is_chat_admin(client, base, chat_id, sender_id).await?;
+    if !is_admin {
+        api::send_ephemeral_status(client, base, chat_id, Some(message_id), "仅群管理员可切换自动下载开关").await?;
+        return Ok(());
+    }
+
+    let enabled = action == "on";
+    switch_store.set(chat_id, enabled)?;
+    let reply = if enabled {
+        "本群自动下载已开启"
+    } else {
+        "本群自动下载已关闭"
+    };
+    api::send_ephemeral_status(client, base, chat_id, Some(message_id), reply).await?;
+    Ok(())
+}
+
+// 调 Bot API getChatMember 校验发送者是否为群管理员或群主。
+// 需求：发给 bot 的消息发送者 user_id 从 message.from.id 取；status 必须是
+//       administrator 或 creator 才算管理员，普通 member 无切换权限。
+// 思路：封装在 runtime 层而非 api.rs（后者由他人负责，避免越界改动）；
+//       网络/解析失败按错误上抛，由调用方告警，不误判为管理员。
+async fn is_chat_admin(
+    client: &reqwest::Client,
+    base: &str,
+    chat_id: i64,
+    user_id: i64,
+) -> anyhow::Result<bool> {
+    let url = format!("{}/getChatMember", base);
+    let response = client
+        .post(&url)
+        .json(&json!({ "chat_id": chat_id, "user_id": user_id }))
+        .send()
+        .await?;
+    let body = response.text().await?;
+    let parsed: Value = serde_json::from_str(&body)?;
+    if parsed.get("ok") != Some(&Value::Bool(true)) {
+        anyhow::bail!("getChatMember 返回错误: {}", body);
+    }
+    let status = parsed
+        .get("result")
+        .and_then(|result| result.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    Ok(status == "administrator" || status == "creator")
 }
