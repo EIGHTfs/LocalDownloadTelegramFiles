@@ -55,13 +55,14 @@ proxy-providers:
       url: https://www.gstatic.com/generate_204
 
 proxy-groups:
+  # 手动选择节点：不用 url-test 自动测速。
+  # 原因：自动测速用 Google(gstatic) 探测，选出的节点对 Telegram 可能不通（曾选中一个节点导致 getUpdates 超时、大文件断流）。
+  # 固定用对 Telegram + 解析站都稳定的节点，由外部 API 显式切换。
   - name: PROXY
-    type: url-test
+    type: select
     proxies: []
     use:
       - sub
-    url: https://www.gstatic.com/generate_204
-    interval: 300
 
 rules:
   - MATCH,PROXY
