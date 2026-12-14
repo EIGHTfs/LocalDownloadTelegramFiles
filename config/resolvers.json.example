@@ -1,4 +1,4 @@
 [
-  { "priority": 2, "base": "https://site-a.example", "protocol": "org_json" },
-  { "priority": 1, "base": "https://site-b.example", "protocol": "net_hmac" }
+  { "priority": 2, "base": "https://site-a.example", "protocol": "json_same_host" },
+  { "priority": 1, "base": "https://site-b.example", "protocol": "form_token" }
 ]

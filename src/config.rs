@@ -126,13 +126,15 @@ impl Config {
 }
 
 // 解析站协议：配置只认这两个名字，代码据此分派具体请求流程，不读站点地址特征。
+// 旧协议命名不副实（没有 HMAC 计算）；新名按"请求体格式 + 直链来源"命名，
+// 既准确又不带站点信息。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResolverProtocol {
     // 两步 REST/JSON：POST 换 token，再拼下载直链。
-    OrgJson,
+    JsonSameHost,
     // token + 表单：先 GET token，再 POST 表单换直链。
-    NetHmac,
+    FormToken,
 }
 
 // 一个解析站的配置项。
@@ -143,7 +145,7 @@ pub struct ResolverSite {
     pub priority: u8,
     // 站点根地址（URL），请求路径由协议实现拼接。
     pub base: String,
-    // 协议选择子，只能是 org_json 或 net_hmac。
+    // 协议选择子，只能是 json_same_host 或 form_token。
     pub protocol: ResolverProtocol,
 }
 
@@ -214,8 +216,8 @@ mod tests {
         fs::write(
             dir.join("resolvers.json"),
             r#"[
-                {"priority": 2, "base": "https://site-a.example", "protocol": "org_json"},
-                {"priority": 1, "base": "https://site-b.example", "protocol": "net_hmac"}
+                {"priority": 2, "base": "https://site-a.example", "protocol": "json_same_host"},
+                {"priority": 1, "base": "https://site-b.example", "protocol": "form_token"}
             ]"#,
         )
         .unwrap();
@@ -223,8 +225,8 @@ mod tests {
         assert_eq!(sites.len(), 2);
         assert_eq!(sites[0].priority, 2);
         assert_eq!(sites[0].base, "https://site-a.example");
-        assert_eq!(sites[0].protocol, ResolverProtocol::OrgJson);
-        assert_eq!(sites[1].protocol, ResolverProtocol::NetHmac);
+        assert_eq!(sites[0].protocol, ResolverProtocol::JsonSameHost);
+        assert_eq!(sites[1].protocol, ResolverProtocol::FormToken);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -235,7 +237,7 @@ mod tests {
         fs::write(
             dir.join("resolvers.json"),
             r#"[
-                {"priority": 2, "base": "https://good.example", "protocol": "org_json"},
+                {"priority": 2, "base": "https://good.example", "protocol": "json_same_host"},
                 {"priority": 1, "base": "https://bad.example", "protocol": "unknown"}
             ]"#,
         )
@@ -261,7 +263,7 @@ mod tests {
         // 多写一个未知字段：严格按契约拒绝该条目，避免拼写错误被静默吞掉。
         fs::write(
             dir.join("resolvers.json"),
-            r#"[{"priority":1,"base":"https://x.example","protocol":"org_json","typo":1}]"#,
+            r#"[{"priority":1,"base":"https://x.example","protocol":"json_same_host","typo":1}]"#,
         )
         .unwrap();
         assert!(load_resolver_sites(Some(&dir)).is_empty());

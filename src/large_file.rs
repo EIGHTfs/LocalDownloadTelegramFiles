@@ -66,7 +66,7 @@ fn apply_action(health: &ResolverHealth, base: &str, action: error_policy::Actio
     }
 }
 // 直链缓存兜底有效期：站点未给出 expires_in、直链里也没有秒级时间戳时使用。
-// 需求：org_json 协议站点返回的直链有效期可能较短（例如 2 小时级别），
+// 需求：json_same_host 协议站点返回的直链有效期可能较短（例如 2 小时级别），
 //       取 2h 既能减少解析又不至于用到过期链接。
 const DEFAULT_LINK_TTL_SECS: i64 = 2 * 60 * 60;
 
@@ -150,10 +150,10 @@ impl ResolverHealth {
     }
 }
 
-// 从 org_json 协议站点响应取直链：POST /api/file-info 返回 file-info，
+// 从 json_same_host 协议站点响应取直链：POST /api/file-info 返回 file-info，
 // GET /api/download?url=&token= 是直链，拼好后返回。
 // 需求：该协议两步：先拿签名 token，再拼 download 端点；返回完整可下载 URL。
-fn direct_from_org(body: &str, telegram_link: &str) -> Option<String> {
+fn direct_from_json_same_host(body: &str, telegram_link: &str) -> Option<String> {
     let parsed: Value = serde_json::from_str(body).ok()?;
     let token = parsed.get("token")?.as_str()?;
     if token.is_empty() { return None; }
@@ -164,8 +164,8 @@ fn direct_from_org(body: &str, telegram_link: &str) -> Option<String> {
     ))
 }
 
-// 从 net_hmac 协议站点响应取直链（旧协议）：{"success":true,"data":{"data":{"link":"..."}}}
-fn direct_from_net(body: &str) -> Option<String> {
+// 从 form_token 协议站点响应取直链：{"success":true,"data":{"data":{"link":"..."}}}
+fn direct_from_form_token(body: &str) -> Option<String> {
     let parsed: Value = serde_json::from_str(body).ok()?;
     if parsed.get("success") != Some(&Value::Bool(true)) { return None; }
     let link = parsed
@@ -186,13 +186,13 @@ async fn resolve_via_site(
 ) -> AnyResult<String> {
     let base = site.base.trim_end_matches('/');
     match site.protocol {
-        ResolverProtocol::OrgJson => resolve_org_json(client, base, telegram_link).await,
-        ResolverProtocol::NetHmac => resolve_net_hmac(client, base, telegram_link).await,
+        ResolverProtocol::JsonSameHost => resolve_json_same_host(client, base, telegram_link).await,
+        ResolverProtocol::FormToken => resolve_form_token(client, base, telegram_link).await,
     }
 }
 
-// org_json：POST /api/file-info → token → 拼 /api/download 直链（相对路径，补 base）。
-async fn resolve_org_json(
+// json_same_host：POST /api/file-info → token → 拼 /api/download 直链（相对路径，补 base）。
+async fn resolve_json_same_host(
     client: &reqwest::Client,
     base: &str,
     telegram_link: &str,
@@ -217,14 +217,14 @@ async fn resolve_org_json(
     let body = response.text().await.context("读取 org file-info 失败")?;
     // 解析失败时把站点原始响应体作为错误返回，让错误工厂能分类真实原因
     // （如确定性的内容不存在 = 不该当限流降权）。
-    match direct_from_org(&body, telegram_link) {
+    match direct_from_json_same_host(&body, telegram_link) {
         Some(path) => Ok(format!("{}{}", base, path)),
         None => Err(anyhow!("org file-info 未返回直链，站点响应: {}", body)),
     }
 }
 
-// net_hmac：GET token → POST proxy.php → link。
-async fn resolve_net_hmac(
+// form_token：GET token → POST proxy.php → link。
+async fn resolve_form_token(
     client: &reqwest::Client,
     base: &str,
     telegram_link: &str,
@@ -257,7 +257,7 @@ async fn resolve_net_hmac(
         .await
         .context("net 解析请求失败")?;
     let post_body = post_resp.text().await.context("读取 net 解析响应失败")?;
-    match direct_from_net(&post_body) {
+    match direct_from_form_token(&post_body) {
         Some(link) => Ok(link),
         None => Err(anyhow!("net proxy.php 未返回直链，站点响应: {}", post_body)),
     }
@@ -626,30 +626,30 @@ mod tests {
 
     // net 站成功响应：从嵌套 data.data.link 取出直链。
     #[test]
-    fn direct_from_net_success_nested() {
+    fn direct_from_form_token_success_nested() {
         let body = r#"{"success":true,"data":{"data":{"link":"https://dl.example/d/abc"}}}"#;
-        assert_eq!(direct_from_net(body), Some("https://dl.example/d/abc".to_string()));
+        assert_eq!(direct_from_form_token(body), Some("https://dl.example/d/abc".to_string()));
     }
 
     // net 站结构扁平时也能取（兼容 data.link）。
     #[test]
-    fn direct_from_net_success_flat() {
+    fn direct_from_form_token_success_flat() {
         let body = r#"{"success":true,"data":{"link":"https://dl.example/d/flat"}}"#;
-        assert_eq!(direct_from_net(body), Some("https://dl.example/d/flat".to_string()));
+        assert_eq!(direct_from_form_token(body), Some("https://dl.example/d/flat".to_string()));
     }
 
     // 失败响应不编造链接。
     #[test]
-    fn direct_from_net_failure_returns_none() {
-        assert_eq!(direct_from_net(r#"{"success":false}"#), None);
-        assert_eq!(direct_from_net("not json"), None);
+    fn direct_from_form_token_failure_returns_none() {
+        assert_eq!(direct_from_form_token(r#"{"success":false}"#), None);
+        assert_eq!(direct_from_form_token("not json"), None);
     }
 
     // org 站：从 file-info 的 token 拼 download 直链。
     #[test]
-    fn direct_from_org_builds_download_url() {
+    fn direct_from_json_same_host_builds_download_url() {
         let body = r#"{"name":"a.zip","size":123,"token":"abc123"}"#;
-        let path = direct_from_org(body, "https://t.me/ch/1").unwrap();
+        let path = direct_from_json_same_host(body, "https://t.me/ch/1").unwrap();
         assert!(path.starts_with("/api/download?url="));
         assert!(path.contains("token=abc123"));
     }
@@ -662,7 +662,7 @@ mod tests {
         let make = |priority: u8, base: &str| ResolverSite {
             priority,
             base: base.to_string(),
-            protocol: ResolverProtocol::OrgJson,
+            protocol: ResolverProtocol::JsonSameHost,
         };
         let sites = vec![make(2, "high.example"), make(1, "low.example")];
         let health = ResolverHealth::default();
@@ -680,7 +680,7 @@ mod tests {
         let make = |base: &str| ResolverSite {
             priority: 1,
             base: base.to_string(),
-            protocol: ResolverProtocol::NetHmac,
+            protocol: ResolverProtocol::FormToken,
         };
         let sites = vec![make("a.example"), make("b.example")];
         let health = ResolverHealth::default();

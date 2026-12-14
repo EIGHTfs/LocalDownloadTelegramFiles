@@ -130,12 +130,12 @@ bash build.sh test
 4. 复制 `config/resolvers.json.example` 为 `config/resolvers.json`，按站点实际协议填条目：
    ```json
    [
-     { "priority": 2, "base": "https://站点A", "protocol": "org_json" },
-     { "priority": 1, "base": "https://站点B", "protocol": "net_hmac" }
+      { "priority": 2, "base": "https://站点A", "protocol": "json_same_host" },
+      { "priority": 1, "base": "https://站点B", "protocol": "form_token" }
    ]
    ```
-   `priority` 大者优先、同级随机；`protocol` 只有 `org_json`（两步 JSON 换直链）和
-   `net_hmac`（token + 表单换直链）两种，代码只按协议分派，不认域名。
+    `priority` 大者优先、同级随机；`protocol` 只有 `json_same_host`（两步 JSON 换直链）和
+    `form_token`（token + 表单换直链）两种，代码只按协议分派，不认域名。
    某站报错/限流自动临时降权换站，恢复后回到原优先级。
    文件不存在或损坏 = 不启用自动解析，只打印 t.me 链接供手动处理；
    路径可用环境变量 `RESOLVERS_CONFIG_DIR` 覆盖（默认 `./config`）。
