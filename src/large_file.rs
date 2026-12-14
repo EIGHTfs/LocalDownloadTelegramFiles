@@ -125,29 +125,14 @@ fn poll_path_from_error(error_text: &str) -> Option<String> {
 }
 
 // 从 ready 响应取真实直链：兼容常见字段，取不到返回 None（上层记完整响应日志）。
-fn direct_from_ready(body: &str) -> Option<String> {
-    let parsed: Value = serde_json::from_str(body).ok()?;
-    if parsed.get("ready").and_then(Value::as_bool) != Some(true) {
-        return None;
-    }
-    for key in ["url", "link", "download_url", "downloadUrl", "direct_url", "directUrl"] {
-        if let Some(value) = parsed.get(key).and_then(Value::as_str) {
-            if !value.is_empty() {
-                return Some(value.to_string());
-            }
-        }
-    }
-    // 兼容嵌套 data 对象。
-    if let Some(data) = parsed.get("data") {
-        for key in ["url", "link", "download_url", "downloadUrl"] {
-            if let Some(value) = data.get(key).and_then(Value::as_str) {
-                if !value.is_empty() {
-                    return Some(value.to_string());
-                }
-            }
-        }
-    }
-    None
+// 判断排队轮询响应是否就绪。
+// 需求：站点 ready 响应形如 {"ready":true,"state":"idle","reason":"ok"}，不含直链字段；
+//       真实文件由原 download URL 重新请求获得，故只需判断 ready 布尔值。
+fn parsed_ready(body: &str) -> bool {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|parsed| parsed.get("ready").and_then(Value::as_bool))
+        .unwrap_or(false)
 }
 
 // 下载结果：业务层据此决定后续动作，不必知道底层通道。
@@ -590,11 +575,13 @@ pub async fn download(
                                 if let Some(poll_path) = poll_path_from_error(&error_text) {
                                     let poll_url = resolve_poll_url(base, &poll_path);
                                     match poll_queued_download(client, &poll_url, message_id).await {
-                                        Ok(real_direct) => {
-                                            let real_direct_owned = real_direct.clone();
+                                        Ok(()) => {
+                                            // 排队就绪：重新请求原 download URL（token 已指向准备好的文件），
+                                            // poll 响应本身不含直链字段。
+                                            let real_direct_owned = direct.clone();
                                             match download_via_curl_blocking(
                                                 proxy_url,
-                                                &real_direct,
+                                                &direct,
                                                 save_path,
                                                 message_id,
                                                 &base,
@@ -720,16 +707,17 @@ async fn download_via_curl_blocking(
     outcome
 }
 
-// 轮询排队中的下载任务，直到 ready 拿到真实直链或超时。
+// 轮询排队中的下载任务，直到 ready 或超时。
 // 需求：org 改为异步排队，blocked/server_busy 属正常排队不能当错误降权；
 //       只有超过总超时才判失败换站，避免无限等待。
-// 思路：按固定间隔 GET poll 地址；ready=true 且能取到直链就返回；
-//       取不到直链时记完整响应日志便于确认字段名；明确 expired/404 时立即失败。
+// 思路：按固定间隔 GET poll 地址；ready=true 即返回 Ok——此时真实文件由原 download URL
+//       重新请求获得（站点已就绪），poll 响应本身不含直链字段，不能从它取 url。
+//       明确 expired/404 时立即失败。
 async fn poll_queued_download(
     client: &reqwest::Client,
     poll_url: &str,
     message_id: i64,
-) -> AnyResult<String> {
+) -> AnyResult<()> {
     let started = Instant::now();
     loop {
         if started.elapsed() >= QUEUE_POLL_TOTAL_TIMEOUT {
@@ -747,15 +735,19 @@ async fn poll_queued_download(
         if status.as_u16() == 404 || lower.contains("expired") || lower.contains("not found") {
             return Err(anyhow!("排队任务已失效: {}", body));
         }
-        if let Some(direct) = direct_from_ready(&body) {
+        // ready=true 即就绪：真实文件需重新请求原 download URL（token 已指向准备好的文件）。
+        // 站点实测 poll 响应只有 {"ready":true,"state":"idle","reason":"ok"}，不含直链字段，
+        // 不能从响应取 url 后继续轮询——那样会在 ready 状态空转直到超时。
+        let is_ready = parsed_ready(&body);
+        if is_ready {
             tracing::info!(
                 channel = "resolver",
                 message_id,
                 poll_url,
-                "排队完成取到直链 url={}",
-                direct
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "排队就绪，重新请求原下载链接"
             );
-            return Ok(direct);
+            return Ok(());
         }
         tracing::info!(
             channel = "resolver",
@@ -1213,29 +1205,16 @@ mod tests {
         );
     }
 
-    // ready 直链提取：兼容多种字段名与嵌套 data；未 ready 返回 None。
+    // ready 判定：只有 ready=true 才算就绪（响应不含直链，真实文件用原 download URL 重取）。
     #[test]
-    fn direct_from_ready_extracts_supported_fields() {
-        assert_eq!(
-            super::direct_from_ready(r#"{"ready":true,"url":"https://cdn.example/a"}"#),
-            Some("https://cdn.example/a".to_string())
-        );
-        assert_eq!(
-            super::direct_from_ready(r#"{"ready":true,"data":{"download_url":"https://cdn.example/b"}}"#),
-            Some("https://cdn.example/b".to_string())
-        );
+    fn parsed_ready_detects_ready_state() {
+        assert!(super::parsed_ready(r#"{"ready":true,"state":"idle","reason":"ok"}"#));
+        assert!(super::parsed_ready(r#"{"ready":true}"#));
+        assert!(!super::parsed_ready(r#"{"ready":false,"state":"blocked"}"#));
+        assert!(!super::parsed_ready("not json"));
         assert_eq!(
             super::resolve_poll_url("https://dl.example", "https://cdn.example/c"),
             "https://cdn.example/c"
-        );
-        assert_eq!(
-            super::direct_from_ready(r#"{"ready":false,"state":"blocked"}"#),
-            None
-        );
-        assert_eq!(
-            super::direct_from_ready(r#"{"ready":true}"#),
-            None,
-            "ready 但无直链字段时记完整响应日志，不能编造 URL"
         );
     }
 
