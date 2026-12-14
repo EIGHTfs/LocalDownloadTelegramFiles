@@ -32,7 +32,7 @@ fn state_file(download_dir: &Path) -> PathBuf {
 }
 
 // 已解析直链的缓存项：url 为可直接交给 curl 的下载链接，expire_at 为 Unix 秒过期时刻。
-// 需求：解析站（telegramdownload.org）每日解析次数有限，已解析过的直链在有效期内应直接复用，
+// 需求：解析站每日解析次数有限，已解析过的直链在有效期内应直接复用，
 //       避免重复解析耗光额度。缓存随状态表 .seen.json 一起持久化，进程重启后依然可用。
 // 思路：expire_at 用 Unix 秒（SystemTime），与具体时区无关；读取时用当前时间判断是否过期。
 #[derive(Clone, Debug)]

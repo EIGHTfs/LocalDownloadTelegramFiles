@@ -3,10 +3,11 @@
 // 思路：dotenvy 只填充未设置的变量，终端已设置的环境变量优先级更高；token 支持环境变量与文件两种来源。
 
 use anyhow::{anyhow, Context, Result};
+use serde::Deserialize;
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 // 全部运行配置的集合。
@@ -31,11 +32,10 @@ pub struct Config {
     // 公开群的 username（不含 @）。群设为公开并设用户名后，
     // 大文件（>20MB，Bot API 下不了）可拼 t.me/<username>/<message_id> 链接交给网页下载器手动拉取。
     pub public_group_username: String,
-    // 解析站列表，格式 "优先级:URL,优先级:URL"。优先级大者优先；相等则运行时随机选。
-    // 留空 = 不启用自动解析。例：2:https://telegramdownload.org,1:https://telegramdownloader.net
-    // 需求：多站互为备份；限制少体验好的给高优先级；同级随机分担负载。
-    // 思路：解析成 (priority, base) 列表，健康度动态降权在 large_file 层做。
-    pub resolver_sites: Vec<(u8, String)>,
+    // 解析站列表：来自 config/resolvers.json 的结构化配置，按优先级降序使用。
+    // 需求：站点地址与协议完全由配置决定，代码不再写死任何具体域名；
+    //       优先级大者优先，相等则运行时随机选；空列表 = 不启用自动解析。
+    pub resolver_sites: Vec<ResolverSite>,
     // 解析间隔（毫秒）：串行解析时两次请求之间的最小间隔。
     // 需求：站点限制"同一文件 30s 冷却"，且短时间高频易触发限流；默认 30 秒。
     pub resolve_interval_ms: u64,
@@ -94,19 +94,7 @@ impl Config {
             .trim_start_matches("https://t.me/")
             .trim_start_matches("t.me/")
             .to_string();
-        // 解析站列表：逐项解析 "优先级:URL"，忽略格式错误的项。
-        // 需求：限制少的站优先级高；同级随机；动态健康度在 large_file 层判定。
-        // 思路：只做格式解析与去尾斜杠，不校验可达性（留给运行时健康探测）。
-        let resolver_sites: Vec<(u8, String)> = env_or("RESOLVER_SITES", "")
-            .split(',')
-            .filter_map(|entry| {
-                let entry = entry.trim();
-                let (priority, base) = entry.split_once(':')?;
-                let priority = priority.trim().parse::<u8>().ok()?;
-                let base = base.trim().trim_end_matches('/').to_string();
-                if base.is_empty() { None } else { Some((priority, base)) }
-            })
-            .collect();
+        let resolver_sites = load_resolver_sites(None);
 
         fs::create_dir_all(&download_dir)
             .with_context(|| format!("无法创建下载目录 {:?}", download_dir))?;
@@ -137,11 +125,146 @@ impl Config {
     }
 }
 
+// 解析站协议：配置只认这两个名字，代码据此分派具体请求流程，不读站点地址特征。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolverProtocol {
+    // 两步 REST/JSON：POST 换 token，再拼下载直链。
+    OrgJson,
+    // token + 表单：先 GET token，再 POST 表单换直链。
+    NetHmac,
+}
+
+// 一个解析站的配置项。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolverSite {
+    // 优先级，数值大者优先；超出 u8 范围按无效条目丢弃。
+    pub priority: u8,
+    // 站点根地址（URL），请求路径由协议实现拼接。
+    pub base: String,
+    // 协议选择子，只能是 org_json 或 net_hmac。
+    pub protocol: ResolverProtocol,
+}
+
+// 读取结构化解析站配置。
+// 需求：站点注册表是结构化数据，由 JSON 文件唯一权威承载；env 只留一个路径覆盖单值。
+// 思路：默认读 <配置目录>/resolvers.json，RESOLVERS_CONFIG_DIR 可覆盖目录；
+//       文件不存在、损坏、字段非法一律返回空列表（关闭自动解析），绝不阻断启动。
+pub fn load_resolver_sites(config_dir: Option<&Path>) -> Vec<ResolverSite> {
+    let dir = config_dir
+        .map(Path::to_path_buf)
+        .or_else(|| env::var_os("RESOLVERS_CONFIG_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("config"));
+    let path = dir.join("resolvers.json");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "解析站配置不可读，自动解析关闭");
+            return Vec::new();
+        }
+    };
+    let raw: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "解析站配置损坏，自动解析关闭");
+            return Vec::new();
+        }
+    };
+    let Some(items) = raw.as_array() else {
+        tracing::warn!(path = %path.display(), "解析站配置顶层不是数组，自动解析关闭");
+        return Vec::new();
+    };
+    let mut sites = Vec::new();
+    for item in items {
+        match serde_json::from_value::<ResolverSite>(item.clone()) {
+            Ok(site) if !site.base.trim().is_empty() => sites.push(site),
+            Ok(_) => tracing::warn!(path = %path.display(), "解析站条目 base 为空，已忽略"),
+            Err(err) => tracing::warn!(path = %path.display(), error = %err, "解析站条目字段非法，已忽略"),
+        }
+    }
+    sites
+}
+
 // 读取环境变量，缺失或空时用默认值。
 // 需求：集中一处，避免各调用点默认值不一致。
 fn env_or(key: &str, default: &str) -> String {
     match env::var(key) {
         Ok(value) if !value.trim().is_empty() => value,
         _ => default.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 建临时配置目录，避免测试污染项目真实 config/。
+    fn temp_config_dir(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("ldtf-resolvers-test-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    // 合法配置：两种协议、优先级、字段都正确解析。
+    #[test]
+    fn load_resolver_sites_valid() {
+        let dir = temp_config_dir("valid");
+        fs::write(
+            dir.join("resolvers.json"),
+            r#"[
+                {"priority": 2, "base": "https://site-a.example", "protocol": "org_json"},
+                {"priority": 1, "base": "https://site-b.example", "protocol": "net_hmac"}
+            ]"#,
+        )
+        .unwrap();
+        let sites = load_resolver_sites(Some(&dir));
+        assert_eq!(sites.len(), 2);
+        assert_eq!(sites[0].priority, 2);
+        assert_eq!(sites[0].base, "https://site-a.example");
+        assert_eq!(sites[0].protocol, ResolverProtocol::OrgJson);
+        assert_eq!(sites[1].protocol, ResolverProtocol::NetHmac);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 非法 protocol：该条丢弃，合法条目保留。
+    #[test]
+    fn load_resolver_sites_invalid_protocol_is_skipped() {
+        let dir = temp_config_dir("bad-protocol");
+        fs::write(
+            dir.join("resolvers.json"),
+            r#"[
+                {"priority": 2, "base": "https://good.example", "protocol": "org_json"},
+                {"priority": 1, "base": "https://bad.example", "protocol": "unknown"}
+            ]"#,
+        )
+        .unwrap();
+        let sites = load_resolver_sites(Some(&dir));
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].base, "https://good.example");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 坏文件容错：不存在、非法 JSON、顶层非数组，都返回空列表不 panic。
+    #[test]
+    fn load_resolver_sites_bad_file_tolerated() {
+        let missing = temp_config_dir("missing");
+        let _ = fs::remove_dir_all(&missing);
+        assert!(load_resolver_sites(Some(&missing)).is_empty());
+
+        let dir = temp_config_dir("broken");
+        fs::write(dir.join("resolvers.json"), "{ this is not json").unwrap();
+        assert!(load_resolver_sites(Some(&dir)).is_empty());
+        fs::write(dir.join("resolvers.json"), r#"{"priority":1}"#).unwrap();
+        assert!(load_resolver_sites(Some(&dir)).is_empty());
+        // 多写一个未知字段：严格按契约拒绝该条目，避免拼写错误被静默吞掉。
+        fs::write(
+            dir.join("resolvers.json"),
+            r#"[{"priority":1,"base":"https://x.example","protocol":"org_json","typo":1}]"#,
+        )
+        .unwrap();
+        assert!(load_resolver_sites(Some(&dir)).is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

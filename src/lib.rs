@@ -10,4 +10,5 @@ pub mod error_policy;
 pub mod large_file;
 pub mod message;
 pub mod model;
+pub mod redact;
 pub mod switches;

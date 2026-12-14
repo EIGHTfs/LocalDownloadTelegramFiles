@@ -124,10 +124,21 @@ bash build.sh test
      → 大文件请手动下载: https://t.me/<群用户名>/29
    ```
    大文件下载失败的消息**不会被删除**，链接一直可用。
-4. 配置 `RESOLVER_SITES=优先级:URL,优先级:URL`（如 `2:https://telegramdownload.org,1:https://telegramdownloader.net`），
-   bot 自动解析：**高优先级优先、同级随机**；某站报错/限流自动临时降权换站，恢复后回到原优先级。
-   两站限制：telegramdownload.org（≤4GB/每日15次/同链接30s冷却，体验好→高优先级）、
-   telegramdownloader.net（点击冷却30–50s/直链24h，次优先级）。留空则只打印 t.me 链接供手动处理。
+4. 复制 `config/resolvers.json.example` 为 `config/resolvers.json`，按站点实际协议填条目：
+   ```json
+   [
+     { "priority": 2, "base": "https://站点A", "protocol": "org_json" },
+     { "priority": 1, "base": "https://站点B", "protocol": "net_hmac" }
+   ]
+   ```
+   `priority` 大者优先、同级随机；`protocol` 只有 `org_json`（两步 JSON 换直链）和
+   `net_hmac`（token + 表单换直链）两种，代码只按协议分派，不认域名。
+   某站报错/限流自动临时降权换站，恢复后回到原优先级。
+   文件不存在或损坏 = 不启用自动解析，只打印 t.me 链接供手动处理；
+   路径可用环境变量 `RESOLVERS_CONFIG_DIR` 覆盖（默认 `./config`）。
+
+   各站配额/冷却/直链有效期不同，按站点实际说明填写；`RESOLVE_INTERVAL_MS` 默认 30s
+   是常见的同文件冷却下限，调小可能触发限流。
 
 不填 `PUBLIC_GROUP_USERNAME` 时，大文件仅打印失败日志，不打印链接。
 

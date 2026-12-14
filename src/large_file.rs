@@ -9,6 +9,7 @@
 //   4. 本层只负责"下载/给出下载线索",删除消息、去重记账等判定留在业务层。
 
 use crate::api;
+use crate::config::{ResolverProtocol, ResolverSite};
 use crate::dedup::DownloadCoordinator;
 use crate::error_policy;
 use anyhow::{anyhow, Context, Result as AnyResult};
@@ -55,9 +56,7 @@ async fn wait_resolve_interval(interval_ms: u64) {
 // 需求：解析站校验 Referer/Origin/X-Requested-With/UA，缺一返回 403。
 const RESOLVER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-// 两个解析站的限制（实测公开配置，简洁记录）：
-// telegramdownload.org  : ≤4GB/文件，每日 15 次，同链接 30s 冷却，直链 2h 有效（高优先级）
-// telegramdownloader.net: 点击冷却 30–50s，token 10min，直链 24h（次优先级）
+// 解析站限制由配置侧维护（配额/冷却/直链有效期各不相同）。
 // 根据错误工厂的动作执行降权；NoPenalty（确定性失败）不降权站点。
 // 需求：错误分类与处理集中在 error_policy，调用方只执行动作。
 fn apply_action(health: &ResolverHealth, base: &str, action: error_policy::Action) {
@@ -67,7 +66,8 @@ fn apply_action(health: &ResolverHealth, base: &str, action: error_policy::Actio
     }
 }
 // 直链缓存兜底有效期：站点未给出 expires_in、直链里也没有秒级时间戳时使用。
-// 需求：telegramdownload.org 直链实测 2 小时有效，取 2h 既能减少解析又不至于用到过期链接。
+// 需求：org_json 协议站点返回的直链有效期可能较短（例如 2 小时级别），
+//       取 2h 既能减少解析又不至于用到过期链接。
 const DEFAULT_LINK_TTL_SECS: i64 = 2 * 60 * 60;
 
 // 下载结果：业务层据此决定后续动作，不必知道底层通道。
@@ -117,34 +117,33 @@ impl ResolverHealth {
     // 按优先级选一个站：过滤惩罚期站点 → 取最高优先级 → 同级随机。
     // 需求：限制少体验好的优先级高；优先级相等则随机分担负载；全被降权时退而求其次。
     // 思路：按优先级降序分组，在第一个"有可用站"的组里随机挑一个。
-    pub fn pick(&self, sites: &[(u8, String)]) -> Option<(u8, String)> {
+    pub fn pick(&self, sites: &[ResolverSite]) -> Option<ResolverSite> {
         if sites.is_empty() { return None; }
-        let mut max_priority = sites.iter().map(|(p, _)| *p).max()?;
+        let mut max_priority = sites.iter().map(|site| site.priority).max()?;
         loop {
-            let available: Vec<&(u8, String)> = sites
+            let available: Vec<&ResolverSite> = sites
                 .iter()
-                .filter(|(priority, base)| *priority == max_priority && !self.is_penalized(base))
+                .filter(|site| site.priority == max_priority && !self.is_penalized(&site.base))
                 .collect();
             if !available.is_empty() {
                 // 同级随机：用当前纳秒时间戳取模，避免引入 rand 依赖。
                 let nanos = Instant::now().elapsed().as_nanos()
                     ^ (&self as *const _ as u64 as u128);
                 let index = (nanos as usize) % available.len();
-                let picked = available[index];
-                return Some((picked.0, picked.1.clone()));
+                return Some(available[index].clone());
             }
             // 该优先级全被降权 → 降一级再试（全被降权时仍返回最高级，保证会试一次）。
             if max_priority == 0 { break; }
             max_priority -= 1;
         }
-        let fallback = sites.iter().max_by_key(|(p, _)| *p)?;
-        Some((fallback.0, fallback.1.clone()))
+        let fallback = sites.iter().max_by_key(|site| site.priority)?;
+        Some(fallback.clone())
     }
 }
 
-// 从 telegramdownload.org 响应取直链：POST /api/file-info 返回 file-info，
+// 从 org_json 协议站点响应取直链：POST /api/file-info 返回 file-info，
 // GET /api/download?url=&token= 是直链，拼好后返回。
-// 需求：该站两步：先拿签名 token，再拼 download 端点；返回完整可下载 URL。
+// 需求：该协议两步：先拿签名 token，再拼 download 端点；返回完整可下载 URL。
 fn direct_from_org(body: &str, telegram_link: &str) -> Option<String> {
     let parsed: Value = serde_json::from_str(body).ok()?;
     let token = parsed.get("token")?.as_str()?;
@@ -156,7 +155,7 @@ fn direct_from_org(body: &str, telegram_link: &str) -> Option<String> {
     ))
 }
 
-// 从 telegramdownloader.net 响应取直链（旧协议）：{"success":true,"data":{"data":{"link":"..."}}}
+// 从 net_hmac 协议站点响应取直链（旧协议）：{"success":true,"data":{"data":{"link":"..."}}}
 fn direct_from_net(body: &str) -> Option<String> {
     let parsed: Value = serde_json::from_str(body).ok()?;
     if parsed.get("success") != Some(&Value::Bool(true)) { return None; }
@@ -168,15 +167,28 @@ fn direct_from_net(body: &str) -> Option<String> {
     if link.is_empty() { None } else { Some(link.to_string()) }
 }
 
-// 统一解析入口：根据站点 URL 自动选协议实现，把 t.me 链接换成直链。
-// 需求：两站协议不同（org=REST/JSON，net=HMAC token+form），对调用方透明。
-// 思路：按 URL 里的域名区分协议；失败返回 Err，由调用方对站点降权并换站。
+// 统一解析入口：按配置里的 protocol 分派到具体协议实现，把 t.me 链接换成直链。
+// 需求：不同解析站协议不同（REST/JSON 或 token+表单），对调用方透明；代码不读站点地址特征。
+// 思路：protocol 由配置文件显式给出；失败返回 Err，由调用方对站点降权并换站。
 async fn resolve_via_site(
+    client: &reqwest::Client,
+    site: &ResolverSite,
+    telegram_link: &str,
+) -> AnyResult<String> {
+    let base = site.base.trim_end_matches('/');
+    match site.protocol {
+        ResolverProtocol::OrgJson => resolve_org_json(client, base, telegram_link).await,
+        ResolverProtocol::NetHmac => resolve_net_hmac(client, base, telegram_link).await,
+    }
+}
+
+// org_json：POST /api/file-info → token → 拼 /api/download 直链（相对路径，补 base）。
+async fn resolve_org_json(
     client: &reqwest::Client,
     base: &str,
     telegram_link: &str,
 ) -> AnyResult<String> {
-    let base = base.trim_end_matches('/');
+    // 解析站可能用 CF 挑战要求真实浏览器 UA，避免被判成脚本。
     let common = |builder: reqwest::RequestBuilder| {
         builder
             .header("User-Agent", RESOLVER_UA)
@@ -184,28 +196,37 @@ async fn resolve_via_site(
             .header("Referer", format!("{}/", base))
             .header("Origin", base)
     };
-
-    if base.contains("telegramdownload.org") {
-        // org：POST /api/file-info → token → 拼 /api/download 直链（相对路径，补 base）。
-        let response = common(client.post(&format!("{}/api/file-info", base)))
-            .header("Content-Type", "application/json")
-            .body(format!(
-                "{{\"url\":\"{}\",\"turnstileToken\":\"\"}}",
-                telegram_link.replace('"', "")
-            ))
-            .send()
-            .await
-            .context("org file-info 请求失败")?;
-        let body = response.text().await.context("读取 org file-info 失败")?;
-        // 解析失败时把站点原始响应体作为错误返回，让错误工厂能分类真实原因
-        // （如 "That post no longer exists" = 确定性失败，不该当限流降权）。
-        return match direct_from_org(&body, telegram_link) {
-            Some(path) => Ok(format!("{}{}", base, path)),
-            None => Err(anyhow!("org file-info 未返回直链，站点响应: {}", body)),
-        };
+    let response = common(client.post(&format!("{}/api/file-info", base)))
+        .header("Content-Type", "application/json")
+        .body(format!(
+            "{{\"url\":\"{}\",\"turnstileToken\":\"\"}}",
+            telegram_link.replace('"', "")
+        ))
+        .send()
+        .await
+        .context("org file-info 请求失败")?;
+    let body = response.text().await.context("读取 org file-info 失败")?;
+    // 解析失败时把站点原始响应体作为错误返回，让错误工厂能分类真实原因
+    // （如确定性的内容不存在 = 不该当限流降权）。
+    match direct_from_org(&body, telegram_link) {
+        Some(path) => Ok(format!("{}{}", base, path)),
+        None => Err(anyhow!("org file-info 未返回直链，站点响应: {}", body)),
     }
+}
 
-    // net：GET token → POST proxy.php → link。
+// net_hmac：GET token → POST proxy.php → link。
+async fn resolve_net_hmac(
+    client: &reqwest::Client,
+    base: &str,
+    telegram_link: &str,
+) -> AnyResult<String> {
+    let common = |builder: reqwest::RequestBuilder| {
+        builder
+            .header("User-Agent", RESOLVER_UA)
+            .header("X-Requested-With", "fetch")
+            .header("Referer", format!("{}/", base))
+            .header("Origin", base)
+    };
     let token_resp = common(client.get(&format!("{}/proxy.php?action=token", base)))
         .send()
         .await
@@ -310,7 +331,7 @@ pub async fn download(
     file_id: &str,
     message_id: i64,
     public_username: &str,
-    resolver_sites: &[(u8, String)],
+    resolver_sites: &[ResolverSite],
     health: &ResolverHealth,
     coordinator: &DownloadCoordinator,
     proxy_url: &str,
@@ -353,14 +374,16 @@ pub async fn download(
                 // 一次性转发几十个文件时按顺序解析，避免同时打站导致瞬时限流。
                 // 注意：只在调用解析站时持锁，缓存命中与直链下载不占锁（下载可并行）。
                 for _ in 0..resolver_sites.len() {
-                    let Some((priority, base)) = health.pick(resolver_sites) else { break };
+                    let Some(site) = health.pick(resolver_sites) else { break };
+                    let base = site.base.as_str();
+                    let priority = site.priority;
 
                     let direct = {
                         let _permit = resolve_semaphore().acquire().await;
-                        // 解析间隔：两次解析请求至少相隔 resolve_interval_ms（站点 30s 冷却）。
+                        // 解析间隔：两次解析请求最小间隔由配置决定（默认 30s 冷却）。
                         // 需求：即使串行，高频请求也会触发限流；持锁内等待保证全局节奏。
                         wait_resolve_interval(resolve_interval_ms).await;
-                        match resolve_via_site(client, &base, &telegram_link).await {
+                        match resolve_via_site(client, &site, &telegram_link).await {
                             Ok(direct) => direct,
                             Err(parse_err) => {
                                 // 站点原始响应体已在错误文本里，工厂据此分类真实原因
@@ -532,23 +555,35 @@ mod tests {
     #[test]
     fn health_pick_prefers_high_priority_and_skips_penalized() {
         use super::ResolverHealth;
-        let sites = vec![(2u8, "high.example".to_string()), (1u8, "low.example".to_string())];
+        use crate::config::{ResolverProtocol, ResolverSite};
+        let make = |priority: u8, base: &str| ResolverSite {
+            priority,
+            base: base.to_string(),
+            protocol: ResolverProtocol::OrgJson,
+        };
+        let sites = vec![make(2, "high.example"), make(1, "low.example")];
         let health = ResolverHealth::default();
-        assert_eq!(health.pick(&sites).unwrap().1, "high.example");
+        assert_eq!(health.pick(&sites).unwrap().base, "high.example");
         // 把高优先级站降权，应改选低优先级。
         health.penalize("high.example", Duration::from_secs(300));
-        assert_eq!(health.pick(&sites).unwrap().1, "low.example");
+        assert_eq!(health.pick(&sites).unwrap().base, "low.example");
     }
 
     // 同级随机：两个相同优先级的站都可能被选中（多次采样覆盖两个）。
     #[test]
     fn health_pick_same_priority_selects_from_group() {
         use super::ResolverHealth;
-        let sites = vec![(1u8, "a.example".to_string()), (1u8, "b.example".to_string())];
+        use crate::config::{ResolverProtocol, ResolverSite};
+        let make = |base: &str| ResolverSite {
+            priority: 1,
+            base: base.to_string(),
+            protocol: ResolverProtocol::NetHmac,
+        };
+        let sites = vec![make("a.example"), make("b.example")];
         let health = ResolverHealth::default();
         let mut seen = std::collections::HashSet::new();
         for _ in 0..200 {
-            seen.insert(health.pick(&sites).unwrap().1);
+            seen.insert(health.pick(&sites).unwrap().base);
         }
         assert!(seen.len() >= 1, "同级至少能选到一个站");
         // 随机性：200 次采样通常覆盖两个；放宽为断言结果都属于该组。
