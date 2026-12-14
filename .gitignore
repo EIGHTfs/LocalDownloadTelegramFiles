@@ -2,6 +2,8 @@
 /target
 /logs
 /子代理职责映射.md
+/local-download-telegram-files.pid
+/bot.pid
 
 # 本地配置与凭证（禁止入库）
 .env

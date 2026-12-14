@@ -503,24 +503,29 @@ pub async fn download(
                     }
                 }
                 // 尝试次数上限 = 站点数，避免无限循环。
-                // 解析串行：全局 Semaphore(1) 保证同时只有 1 个解析请求在飞，
-                // 一次性转发几十个文件时按顺序解析，避免同时打站导致瞬时限流。
+                // 解析串行：全局 Semaphore(1) 保证同时只有 1 个解析请求在飞。
+                // 关键：选站(pick)必须放在锁内——先拿锁，再看各站当前冷却/惩罚状态来选站、
+                //       等冷却、标记，全程持锁。若在锁外 pick，多个并发任务会读到同一份过期状态，
+                //       都选中同一站且都认为"不用等"，导致连续请求同一站、冷却/轮转全部失效。
                 // 注意：只在调用解析站时持锁，缓存命中与直链下载不占锁（下载可并行）。
                 for _ in 0..resolver_sites.len() {
-                    let Some((site, cooldown)) = health.pick(resolver_sites) else { break };
-                    let base = site.base.as_str();
-                    let priority = site.priority;
-
                     let direct = {
                         let _permit = resolve_semaphore().acquire().await;
-                        // 每站独立冷却：只有全站都在冷却时才等待最早可用的那个站；
-                        // 轮到冷却中的站已被 pick 跳过，正常批量解析不空等。
+                        // 锁内重新选站：此刻其它任务已释放锁，状态是最新的。
+                        let Some((site, cooldown)) = health.pick(resolver_sites) else { break };
+                        let base = site.base.as_str();
+                        let priority = site.priority;
+                        // 全站都在冷却时 pick 返回冷却最短的站 + 需等待时长；持锁等它冷却完。
                         if !cooldown.is_zero() {
                             tokio::time::sleep(cooldown).await;
                         }
+                        // 等完再标记：确保同站下一次 pick 能看到本次解析时刻。
                         health.mark_resolved(base);
                         match resolve_via_site(client, &site, &telegram_link).await {
-                            Ok(direct) => direct,
+                            Ok(direct) => {
+                                tracing::info!(channel = "resolver", site = %base, priority, message_id, "解析通道成功");
+                                (direct, site.clone())
+                            }
                             Err(parse_err) => {
                                 // 站点原始响应体已在错误文本里，工厂据此分类真实原因
                                 // （如 post no longer exists = InvalidLink，不该当限流降权）。
@@ -532,6 +537,9 @@ pub async fn download(
                             }
                         }
                     }; // permit 释放：后面的下载不占解析锁，可并行
+                    let (direct, site) = direct;
+                    let base = site.base.as_str();
+                    let priority = site.priority;
 
                     let expire_at = extract_expire_at(&direct, None)
                         .unwrap_or_else(|| now_unix_secs() + DEFAULT_LINK_TTL_SECS);
