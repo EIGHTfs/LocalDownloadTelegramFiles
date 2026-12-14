@@ -265,6 +265,39 @@ fn direct_from_form_token(body: &str) -> Option<String> {
     if link.is_empty() { None } else { Some(link.to_string()) }
 }
 
+// 从解析响应提取文件预期字节数，供提交前严格校验。
+// 需求：org file-info 响应带 "size"/"file_size"；net proxy.php 响应 data.data 带 "file_size"/"size"。
+// 思路：只认 JSON 数字（as_u64），跳过字符串/负数/0；取不到返回 None，表示"该站未给 size"，
+//       此时 finish_download 跳过大小校验（兼容拿不到 size 的站点，不误伤正常下载）。
+fn extract_expected_size(body: &str) -> Option<u64> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let positive = |value: Option<&Value>| -> Option<u64> {
+        let size = value?.as_u64()?;
+        if size > 0 { Some(size) } else { None }
+    };
+    if let Some(size) = positive(parsed.get("size").or_else(|| parsed.get("file_size"))) {
+        return Some(size);
+    }
+    let data = parsed.get("data")?;
+    let inner = data.get("data").unwrap_or(data);
+    positive(inner.get("file_size").or_else(|| inner.get("size")))
+}
+
+// 换站时是否必须丢弃旧 .part 从头下载，而不是用 -C - 续传。
+// 需求：换站后字节流可能不同（同一文件不同站编码/切分不一致），
+//       旧 .part 与新的 expected_size 不一致时必须从头，不能拼出一个损坏文件。
+// 思路：新 size 已知、旧 .part 已 >= 新 size（说明是其它版本/已下完）→ 从头；
+//       前后两站都记录了 size 且不一致 → 从头；否则（size 一致、part 未满，或任一侧未知）→ 允许续传。
+fn should_restart_part(part_size: u64, new_expected: Option<u64>, last_expected: Option<u64>) -> bool {
+    let Some(new_size) = new_expected else {
+        return false; // 新站没给 size，沿用现有续传行为
+    };
+    if part_size >= new_size {
+        return true; // .part 已满或超出，绝不能续传
+    }
+    matches!((last_expected, new_expected), (Some(old), Some(new)) if old != new)
+}
+
 // 统一解析入口：按配置里的 protocol 分派到具体协议实现，把 t.me 链接换成直链。
 // 需求：不同解析站协议不同（REST/JSON 或 token+表单），对调用方透明；代码不读站点地址特征。
 // 思路：protocol 由配置文件显式给出；失败返回 Err，由调用方对站点降权并换站。
@@ -272,7 +305,7 @@ async fn resolve_via_site(
     client: &reqwest::Client,
     site: &ResolverSite,
     telegram_link: &str,
-) -> AnyResult<String> {
+) -> AnyResult<(String, Option<u64>)> {
     let base = site.base.trim_end_matches('/');
     match site.protocol {
         ResolverProtocol::JsonSameHost => resolve_json_same_host(client, base, telegram_link).await,
@@ -285,7 +318,7 @@ async fn resolve_json_same_host(
     client: &reqwest::Client,
     base: &str,
     telegram_link: &str,
-) -> AnyResult<String> {
+) -> AnyResult<(String, Option<u64>)> {
     // 解析站可能用 CF 挑战要求真实浏览器 UA，避免被判成脚本。
     let common = |builder: reqwest::RequestBuilder| {
         builder
@@ -304,10 +337,11 @@ async fn resolve_json_same_host(
         .await
         .context("org file-info 请求失败")?;
     let body = response.text().await.context("读取 org file-info 失败")?;
+    let expected_size = extract_expected_size(&body);
     // 解析失败时把站点原始响应体作为错误返回，让错误工厂能分类真实原因
     // （如确定性的内容不存在 = 不该当限流降权）。
     match direct_from_json_same_host(&body, telegram_link) {
-        Some(path) => Ok(format!("{}{}", base, path)),
+        Some(path) => Ok((format!("{}{}", base, path), expected_size)),
         None => Err(anyhow!("org file-info 未返回直链，站点响应: {}", body)),
     }
 }
@@ -317,7 +351,7 @@ async fn resolve_form_token(
     client: &reqwest::Client,
     base: &str,
     telegram_link: &str,
-) -> AnyResult<String> {
+) -> AnyResult<(String, Option<u64>)> {
     let common = |builder: reqwest::RequestBuilder| {
         builder
             .header("User-Agent", RESOLVER_UA)
@@ -346,8 +380,9 @@ async fn resolve_form_token(
         .await
         .context("net 解析请求失败")?;
     let post_body = post_resp.text().await.context("读取 net 解析响应失败")?;
+    let expected_size = extract_expected_size(&post_body);
     match direct_from_form_token(&post_body) {
-        Some(link) => Ok(link),
+        Some(link) => Ok((link, expected_size)),
         None => Err(anyhow!("net proxy.php 未返回直链，站点响应: {}", post_body)),
     }
 }
@@ -454,6 +489,8 @@ pub async fn download(
                 // 缓存键用 file_id：它在调用方（tasks.rs）稳定传入，且与解析站的 t.me 链接一一对应，
                 // 同一文件重复下载时命中同一条缓存记录。
                 let cache_key = file_id;
+                // 换站字节流一致性：记录上一站给出的 size，供新站比较后决定是否清 .part 重下。
+                let mut last_expected_size: Option<u64> = None;
                 if let Some(cached) = coordinator.get_cached_link(cache_key) {
                     tracing::info!(
                         channel = "resolver",
@@ -468,6 +505,7 @@ pub async fn download(
                         save_path,
                         message_id,
                         "cached",
+                        cached.size,
                     ).await {
                         Ok(bytes_written) => {
                             return Ok(DownloadOutcome::Downloaded(bytes_written));
@@ -493,6 +531,7 @@ pub async fn download(
                         save_path,
                         message_id,
                         "partial",
+                        partial.size,
                     ).await {
                         Ok(bytes_written) => {
                             return Ok(DownloadOutcome::Downloaded(bytes_written));
@@ -532,9 +571,9 @@ pub async fn download(
                             "发起解析（冷却起点）"
                         );
                         match resolve_via_site(client, &site, &telegram_link).await {
-                            Ok(direct) => {
+                            Ok((direct, expected_size)) => {
                                 tracing::info!(channel = "resolver", site = %base, priority, message_id, "解析通道成功");
-                                (direct, site.clone())
+                                (direct, expected_size, site.clone())
                             }
                             Err(parse_err) => {
                                 // 站点原始响应体已在错误文本里，工厂据此分类真实原因
@@ -547,9 +586,26 @@ pub async fn download(
                             }
                         }
                     }; // permit 释放：后面的下载不占解析锁，可并行
-                    let (direct, site) = direct;
+                    let (direct, expected_size, site) = direct;
                     let base = site.base.as_str();
                     let priority = site.priority;
+
+                    // 换站续传保护：新站 size 已知时，旧 .part 已到/超过新 size，或前后两站 size 不一致，
+                    // 说明字节流版本不同，清掉 .part 从头下载；size 一致（或未知）才沿用 -C - 续传。
+                    let part_size = part_file_size_for_path(save_path).unwrap_or(0);
+                    if should_restart_part(part_size, expected_size, last_expected_size) {
+                        tracing::warn!(
+                            channel = "resolver",
+                            site = %base,
+                            message_id,
+                            part_size,
+                            expected_size = ?expected_size,
+                            last_expected_size = ?last_expected_size,
+                            "换站大小不一致，清空 .part 从头下载"
+                        );
+                        let _ = std::fs::remove_file(&part_path_for(save_path));
+                    }
+                    last_expected_size = expected_size.or(last_expected_size);
 
                     let expire_at = extract_expire_at(&direct, None)
                         .unwrap_or_else(|| now_unix_secs() + DEFAULT_LINK_TTL_SECS);
@@ -568,10 +624,11 @@ pub async fn download(
                         save_path,
                         message_id,
                         &base,
+                        expected_size,
                     ).await {
                         Ok(bytes_written) => {
                             // 解析成功且下载完成：把直链与过期时刻存进缓存，下次同文件直接复用。
-                            coordinator.save_link(cache_key, direct.clone(), expire_at);
+                            coordinator.save_link(cache_key, direct.clone(), expire_at, expected_size);
                             tracing::info!(channel = "resolver", site = %base, priority, cache = "miss", message_id, "下载路径");
                             return Ok(DownloadOutcome::Downloaded(bytes_written));
                         }
@@ -584,6 +641,7 @@ pub async fn download(
                                 direct.clone(),
                                 expire_at,
                                 partial_bytes,
+                                expected_size,
                             );
                             // org 排队协议：下载响应是 queued JSON 时，原 URL 只是排队入口。
                             // 需求：轮询 poll 到 ready 后取真实直链重新下载，并把真实直链写缓存。
@@ -603,12 +661,14 @@ pub async fn download(
                                                 save_path,
                                                 message_id,
                                                 &base,
+                                                expected_size,
                                             ).await {
                                                 Ok(bytes_written) => {
                                                     coordinator.save_link(
                                                         cache_key,
                                                         real_direct_owned,
                                                         expire_at,
+                                                        expected_size,
                                                     );
                                                     tracing::info!(
                                                         channel = "resolver",
@@ -677,6 +737,7 @@ async fn download_via_curl_blocking(
     save_path: &Path,
     message_id: i64,
     site: &str,
+    expected_size: Option<u64>,
 ) -> AnyResult<usize> {
     let owned_proxy = proxy_url.to_string();
     let owned_url = direct_url.to_string();
@@ -693,7 +754,7 @@ async fn download_via_curl_blocking(
     // 计时起点紧贴 spawn_blocking：只覆盖 curl 子进程执行，不含解析/间隔/换站等待。
     let started_at = Instant::now();
     let outcome = tokio::task::spawn_blocking(move || {
-        curl_download(&owned_proxy, &owned_url, &owned_save_path)
+        curl_download(&owned_proxy, &owned_url, &owned_save_path, expected_size)
     })
     .await
     .context("curl 阻塞任务被取消")?;
@@ -799,7 +860,12 @@ fn transfer_speed_mbps(size_bytes: usize, duration_ms: u64) -> f64 {
 // 需求：大文件用 reqwest/rustls 容易卡死；curl 对目标 CDN 可靠且支持 Range。
 // 思路：不再依赖 resume 参数——只要 .part 存在且非空就带 -C -；curl18/56 断流时
 //       在同一个 .part 上有限次续传，5xx/429 立刻失败交上层换站；成功后 rename。
-fn curl_download(proxy_url: &str, direct_url: &str, save_path: &Path) -> AnyResult<usize> {
+fn curl_download(
+    proxy_url: &str,
+    direct_url: &str,
+    save_path: &Path,
+    expected_size: Option<u64>,
+) -> AnyResult<usize> {
     let part_path = part_path_for(save_path);
     let mut curl_attempts = 0usize;
 
@@ -811,7 +877,7 @@ fn curl_download(proxy_url: &str, direct_url: &str, save_path: &Path) -> AnyResu
             .context("执行 curl 失败（curl 是否在 PATH 中？）")?;
 
         if output.status.success() {
-            return finish_download(&part_path, save_path);
+            return finish_download(&part_path, save_path, expected_size);
         }
 
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -877,7 +943,7 @@ fn part_path_for(save_path: &Path) -> PathBuf {
 }
 
 // 校验并提交下载结果：0 字节视为失败，.part 保留供下次续传；成功才 rename。
-fn finish_download(part_path: &Path, save_path: &Path) -> AnyResult<usize> {
+fn finish_download(part_path: &Path, save_path: &Path, expected_size: Option<u64>) -> AnyResult<usize> {
     let size = part_file_size(part_path)
         .with_context(|| format!("读取下载文件失败: {:?}", part_path))?;
     if size == 0 {
@@ -897,6 +963,20 @@ fn finish_download(part_path: &Path, save_path: &Path) -> AnyResult<usize> {
             return Err(anyhow!("下载响应为 JSON 而非文件，防误判拒绝提交"));
         }
         DownloadJsonKind::Binary => {}
+    }
+    // 提交前严格大小校验：站点给出 expected_size 时，实际字节数不一致就是错误文件。
+    // 需求：部分下载/错站字节流/排队兜底都不能被 mark_done 并删原消息。
+    // 思路：不符时删 .part（它不是有效断点，避免下次 -C - 续出损坏文件），返回错误交换站流程；
+    //       None 表示解析站没给 size，跳过校验以兼容旧站点。
+    if let Some(expected) = expected_size {
+        if size != expected {
+            let _ = std::fs::remove_file(part_path);
+            return Err(anyhow!(
+                "文件大小不符 expected={} actual={}",
+                expected,
+                size
+            ));
+        }
     }
     std::fs::rename(part_path, save_path)
         .with_context(|| format!("提交下载文件失败: {:?} -> {:?}", part_path, save_path))?;
@@ -1260,7 +1340,7 @@ mod tests {
             br#"{"queued":true,"poll":"/api/status?id=1","code":"queued"}"#,
         )
         .unwrap();
-        let error = super::finish_download(&part_path, &save_path).unwrap_err();
+        let error = super::finish_download(&part_path, &save_path, None).unwrap_err();
         assert!(
             error.to_string().contains("poll=/api/status?id=1"),
             "排队错误应带 poll 路径"
@@ -1271,8 +1351,130 @@ mod tests {
         // 正常二进制仍按原逻辑提交。
         let binary = b"PK\x03\x04real-zip-content";
         std::fs::write(&part_path, binary).unwrap();
-        assert_eq!(super::finish_download(&part_path, &save_path).unwrap(), binary.len());
+        assert_eq!(super::finish_download(&part_path, &save_path, None).unwrap(), binary.len());
         assert_eq!(std::fs::read(&save_path).unwrap(), binary);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // size 提取字段真实性：org 顶层 size/file_size，net data.data.file_size/size。
+    #[test]
+    fn extract_expected_size_reads_real_response_fields() {
+        // org file-info 顶层 size。
+        assert_eq!(
+            super::extract_expected_size(r#"{"token":"abc","size":165000000}"#),
+            Some(165_000_000)
+        );
+        assert_eq!(
+            super::extract_expected_size(r#"{"token":"abc","file_size":2048}"#),
+            Some(2048)
+        );
+        // net proxy.php 嵌套 data.data。
+        assert_eq!(
+            super::extract_expected_size(r#"{"success":true,"data":{"data":{"link":"https://x","file_size":4096}}}"#),
+            Some(4096)
+        );
+        assert_eq!(
+            super::extract_expected_size(r#"{"success":true,"data":{"data":{"size":8192}}}"#),
+            Some(8192)
+        );
+        // 拿不到 size 时 None：字符串、负数、0、缺失字段都不当作有效大小。
+        assert_eq!(super::extract_expected_size(r#"{"token":"x","size":"165000000"}"#), None);
+        assert_eq!(super::extract_expected_size(r#"{"token":"x","size":-1}"#), None);
+        assert_eq!(super::extract_expected_size(r#"{"token":"x","size":0}"#), None);
+        assert_eq!(super::extract_expected_size(r#"{"token":"x"}"#), None);
+        assert_eq!(super::extract_expected_size("not json"), None);
+    }
+
+    // 提交前大小校验：匹配通过、不符失败且删 .part、None 跳过校验。
+    #[test]
+    fn finish_download_size_check_matching_mismatch_and_none() {
+        let root = std::env::temp_dir().join(format!("ldtf-size-{}-{}", std::process::id(), 1));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 匹配：正常提交。
+        let exact = root.join("exact.bin");
+        let part_exact = super::part_path_for(&exact);
+        let payload = b"exact-payload";
+        std::fs::write(&part_exact, payload).unwrap();
+        assert_eq!(
+            super::finish_download(&part_exact, &exact, Some(payload.len() as u64)).unwrap(),
+            payload.len()
+        );
+        assert_eq!(std::fs::read(&exact).unwrap(), payload);
+
+        // 不符：判失败、不 rename、删 .part（错误文本含 expected/actual）。
+        let partial = root.join("partial.bin");
+        let part_partial = super::part_path_for(&partial);
+        std::fs::write(&part_partial, b"short").unwrap();
+        let error = super::finish_download(&part_partial, &partial, Some(999))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("文件大小不符 expected=999 actual=5"), "{}", error);
+        assert!(!partial.exists(), "大小不符绝不提交为最终文件");
+        assert!(!part_partial.exists(), "大小不符删 .part，避免续出损坏文件");
+
+        // None：跳过校验，兼容没给 size 的站点。
+        let unknown = root.join("unknown.bin");
+        let part_unknown = super::part_path_for(&unknown);
+        std::fs::write(&part_unknown, b"any-size").unwrap();
+        assert_eq!(
+            super::finish_download(&part_unknown, &unknown, None).unwrap(),
+            b"any-size".len()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // 换站续传边界：size 不同/已满清 .part；size 一致未满或 size 未知可续传。
+    #[test]
+    fn should_restart_part_boundaries() {
+        // 换站 size 不同 → 从头。
+        assert!(super::should_restart_part(1000, Some(5000), Some(9000)));
+        // 旧 .part 已到/超过新 size → 从头（无论旧站 size 是否一致）。
+        assert!(super::should_restart_part(5000, Some(5000), Some(5000)));
+        assert!(super::should_restart_part(6000, Some(5000), Some(5000)));
+        // size 一致且未满 → 允许 -C - 续传。
+        assert!(!super::should_restart_part(1000, Some(5000), Some(5000)));
+        // 新站无 size → 沿用原续传行为；旧站无 size 但 part 未满 → 允许续传。
+        assert!(!super::should_restart_part(1000, None, Some(5000)));
+        assert!(!super::should_restart_part(1000, Some(5000), None));
+    }
+
+    // 缓存命中路径闭环：缓存里存的 size 被读出后传给 finish_download 校验。
+    // 需求：缓存命中是大头路径，size 必须真正贯通到提交校验，不能写死 None。
+    #[test]
+    fn cached_size_is_used_for_download_validation() {
+        let root = std::env::temp_dir().join(format!("ldtf-cache-size-{}-{}", std::process::id(), 1));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let coordinator = crate::dedup::DownloadCoordinator::new(&root);
+        let future = super::now_unix_secs() + 3600;
+        coordinator.save_link("UID", "http://cached/file".to_string(), future, Some(5000));
+
+        // 模拟缓存命中：从缓存取回 size（与 download() 中 cached.size 同源），传给提交校验。
+        let cached = coordinator.get_cached_link("UID").expect("缓存应命中");
+        let save_path = root.join("cached.bin");
+        let part_path = super::part_path_for(&save_path);
+        std::fs::write(&part_path, b"partial-only").unwrap();
+        let error = super::finish_download(&part_path, &save_path, cached.size)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("文件大小不符 expected=5000 actual=12"),
+            "缓存 size 必须触发校验: {}",
+            error
+        );
+        assert!(!save_path.exists(), "校验失败不得提交最终文件");
+        assert!(!part_path.exists(), "校验失败应删 .part");
+
+        // size 一致时正常提交。
+        let payload = vec![0u8; 5000];
+        std::fs::write(&part_path, &payload).unwrap();
+        assert_eq!(
+            super::finish_download(&part_path, &save_path, cached.size).unwrap(),
+            5000
+        );
+        assert_eq!(std::fs::read(&save_path).unwrap(), payload);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1366,7 +1568,7 @@ mod tests {
         };
         let proxy = std::env::var("TEST_PROXY_URL").unwrap_or_default();
         let out = std::env::temp_dir().join(format!("tg-dl-curl-test-{}", std::process::id()));
-        let written = super::curl_download(&proxy, &url, &out).expect("直链下载应成功");
+        let written = super::curl_download(&proxy, &url, &out, None).expect("直链下载应成功");
         assert!(written > 0, "应下载到非零字节");
         assert_eq!(std::fs::metadata(&out).unwrap().len(), written as u64, "落盘大小应与返回一致");
         let _ = std::fs::remove_file(&out);

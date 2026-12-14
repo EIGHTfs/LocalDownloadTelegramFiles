@@ -39,6 +39,10 @@ fn state_file(download_dir: &Path) -> PathBuf {
 pub struct CachedLink {
     pub url: String,
     pub expire_at: i64,
+    // 解析站给出的文件预期字节数：命中缓存时传给下载层做提交前大小校验。
+    // 需求：缓存命中是重复下载的大头，没有 size 就等于绕开大小校验。
+    // 兼容：旧 .seen.json 没有该字段时读成 None，下载层据此跳过校验。
+    pub size: Option<u64>,
 }
 
 // 传输中断时留下的直链快照：与成功缓存分开保存，避免失败链接顶掉可用的成功链接。
@@ -50,6 +54,8 @@ pub struct PartialLinkState {
     pub url: String,
     pub expire_at: i64,
     pub partial_bytes: u64,
+    // 同 CachedLink：中断快照恢复缓存路径时也要带 size 校验。
+    pub size: Option<u64>,
 }
 
 impl PartialLinkState {
@@ -187,12 +193,17 @@ fn parse_cached_link(
                     url: url.to_string(),
                     expire_at,
                     partial_bytes,
+                    size: value.get("size").and_then(Value::as_u64),
                 },
             )),
         );
     }
     (
-        Some(CachedLink { url: url.to_string(), expire_at }),
+        Some(CachedLink {
+            url: url.to_string(),
+            expire_at,
+            size: value.get("size").and_then(Value::as_u64),
+        }),
         None,
     )
 }
@@ -228,6 +239,7 @@ fn save_state(
             "status": CACHE_STATUS,
             "url": link.url,
             "expire_at": link.expire_at,
+            "size": link.size,
         }));
     }
     // 中断快照与成功缓存同格兼容：写 kind=partial 与 .part 大小，过期项落盘时清理。
@@ -243,6 +255,7 @@ fn save_state(
             "url": partial.url,
             "expire_at": partial.expire_at,
             "partial_bytes": partial.partial_bytes,
+            "size": partial.size,
         }));
     }
     let text = serde_json::to_string_pretty(&Value::Object(object)).context("序列化下载状态失败")?;
@@ -300,12 +313,12 @@ impl DownloadCoordinator {
     // 保存解析成功的直链到缓存并落盘，供后续同一文件复用。
     // 需求：解析次数有限，新直链必须持久化，进程重启后仍可复用；与 done/pending 状态共存兼容。
     // 思路：写入内存后调用 flush 原子写回 .seen.json；过期项不会写入（save_state 会过滤）。
-    pub fn save_link(&self, unique_id: &str, url: String, expire_at: i64) {
+    pub fn save_link(&self, unique_id: &str, url: String, expire_at: i64, size: Option<u64>) {
         {
             let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
             links.insert(
                 unique_id.to_string(),
-                CachedLink { url, expire_at },
+                CachedLink { url, expire_at, size },
             );
             let mut partial_links = self.partial_links.lock().unwrap_or_else(|e| e.into_inner());
             partial_links.remove(unique_id);
@@ -322,6 +335,7 @@ impl DownloadCoordinator {
         url: String,
         expire_at: i64,
         partial_bytes: u64,
+        size: Option<u64>,
     ) {
         {
             let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
@@ -336,6 +350,7 @@ impl DownloadCoordinator {
                     url,
                     expire_at,
                     partial_bytes,
+                    size,
                 },
             );
         }
@@ -564,18 +579,24 @@ mod tests {
         let dir = fresh_test_dir("cache_save");
         let coordinator = DownloadCoordinator::new(&dir);
         let future = now_unix_secs() + 3600;
-        coordinator.save_link("UID_CACHE", "http://direct/file".to_string(), future);
+        coordinator.save_link("UID_CACHE", "http://direct/file".to_string(), future, Some(123456));
         let hit = coordinator.get_cached_link("UID_CACHE").expect("未过期缓存应命中");
         assert_eq!(hit.url, "http://direct/file");
         assert_eq!(hit.expire_at, future);
+        assert_eq!(hit.size, Some(123456), "size 应在缓存命中时可读回");
         // 新实例从 .seen.json 重建，仍可读回同一条缓存（持久化验证）。
         let reloaded = DownloadCoordinator::new(&dir);
         assert_eq!(
             reloaded.get_cached_link("UID_CACHE").expect("重启后缓存应仍有效").url,
             "http://direct/file"
         );
+        assert_eq!(
+            reloaded.get_cached_link("UID_CACHE").expect("重启后缓存应仍有效").size,
+            Some(123456),
+            "size 应随 .seen.json 持久化"
+        );
         // 过期项：保存后 get 返回 None（惰性清理），且不会写进状态表。
-        coordinator.save_link("UID_EXPIRED", "http://old".to_string(), now_unix_secs() - 1);
+        coordinator.save_link("UID_EXPIRED", "http://old".to_string(), now_unix_secs() - 1, None);
         assert!(coordinator.get_cached_link("UID_EXPIRED").is_none());
         let text = fs::read_to_string(state_file(&dir)).unwrap();
         assert!(!text.contains("UID_EXPIRED"), "过期缓存不应持久化");
@@ -588,12 +609,13 @@ mod tests {
         let dir = fresh_test_dir("partial_link");
         let coordinator = DownloadCoordinator::new(&dir);
         let future = now_unix_secs() + 3600;
-        coordinator.save_link("UID_OK", "http://success/file".to_string(), future);
+        coordinator.save_link("UID_OK", "http://success/file".to_string(), future, Some(500));
         coordinator.save_partial_link(
             "UID_FAIL",
             "http://interrupted/file".to_string(),
             future,
             165_000_000,
+            Some(200_000_000),
         );
         // 成功 key 已存在时，失败快照不得覆盖成功缓存。
         coordinator.save_partial_link(
@@ -601,6 +623,7 @@ mod tests {
             "http://stale/file".to_string(),
             future,
             1024,
+            Some(2048),
         );
         assert_eq!(
             coordinator.get_cached_link("UID_OK").expect("成功缓存应保留").url,
@@ -611,6 +634,7 @@ mod tests {
             .expect("中断直链应可读");
         assert_eq!(partial.url, "http://interrupted/file");
         assert_eq!(partial.partial_bytes, 165_000_000);
+        assert_eq!(partial.size, Some(200_000_000), "partial 快照应带 size");
 
         let reloaded = DownloadCoordinator::new(&dir);
         assert_eq!(
@@ -622,6 +646,37 @@ mod tests {
             "http://interrupted/file"
         );
         assert!(reloaded.get_partial_link("UID_OK").is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // 旧 .seen.json 无 size 字段：成功缓存与 partial 快照都读成 None，兼容历史数据。
+    #[test]
+    fn legacy_cache_without_size_loads_as_none() {
+        let dir = fresh_test_dir("legacy_no_size");
+        let future = now_unix_secs() + 3600;
+        fs::write(
+            state_file(&dir),
+            serde_json::json!({
+                "UID_OLD": {
+                    "status": CACHE_STATUS,
+                    "url": "http://old/file",
+                    "expire_at": future
+                },
+                "UID_OLD_PARTIAL": {
+                    "status": CACHE_STATUS,
+                    "kind": PartialLinkState::marker(),
+                    "key": "UID_OLD_PARTIAL",
+                    "url": "http://old/partial",
+                    "expire_at": future,
+                    "partial_bytes": 512
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let coordinator = DownloadCoordinator::new(&dir);
+        assert_eq!(coordinator.get_cached_link("UID_OLD").expect("旧缓存应可读").size, None);
+        assert_eq!(coordinator.get_partial_link("UID_OLD_PARTIAL").expect("旧快照应可读").size, None);
         fs::remove_dir_all(dir).unwrap();
     }
 
