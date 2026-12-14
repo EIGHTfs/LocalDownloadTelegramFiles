@@ -29,6 +29,12 @@ fi
 SUB_URL="$(head -n 1 "$SUB_FILE" | tr -d '\r\n')"
 mkdir -p "$CONFIG_DIR"
 
+# 订阅缓存必须与当前订阅一致：订阅 URL 更换后，旧缓存里的节点数量/内容仍是旧的，
+# mihomo 会优先用缓存不重拉 → 节点数对不上（曾出现新订阅9个却显示19个旧节点）。
+# 启动前删除所有缓存（注意 mihomo 以 config/ 为工作目录，path ./config/sub Providers.yaml
+# 实际落在 config/config/ 下——必须递归找，不能只找一层）。缓存可被代理自动重建，无需保留。
+find "$CONFIG_DIR" -type f -name 'sub Providers.yaml' -delete
+
 # 生成 mihomo 配置：订阅作为 external-subscription 引入，本地不存节点明文。
 cat > "$MIHOMO_YAML" <<EOF
 port: $PORT

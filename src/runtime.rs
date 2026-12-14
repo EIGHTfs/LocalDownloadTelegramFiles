@@ -6,7 +6,7 @@
 
 use local_download_telegram_files::message_policy::StatusReplyKind;
 use crate::tasks;
-use local_download_telegram_files::{api, dedup, large_file, message, switches};
+use local_download_telegram_files::{api, dedup, inbox, large_file, message, switches};
 use local_download_telegram_files::config::Config;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -23,6 +23,8 @@ pub struct AppState {
     pub health: Arc<large_file::ResolverHealth>,
     // 按群自动下载开关：默认关闭，白名单群需管理员 /switch on 才下载。
     pub switches: Arc<switches::SwitchStore>,
+    // 消息收件箱：update 先落盘再推进 offset，崩溃/重启不丢消息。
+    pub inbox: Arc<inbox::UpdateInbox>,
 }
 
 impl AppState {
@@ -33,6 +35,7 @@ impl AppState {
         coordinator: dedup::DownloadCoordinator,
         health: large_file::ResolverHealth,
         switch_store: switches::SwitchStore,
+        inbox: inbox::UpdateInbox,
     ) -> Self {
         Self {
             client: Arc::new(client),
@@ -40,6 +43,7 @@ impl AppState {
             coordinator: Arc::new(coordinator),
             health: Arc::new(health),
             switches: Arc::new(switch_store),
+            inbox: Arc::new(inbox),
         }
     }
 
@@ -71,7 +75,8 @@ impl AppState {
         if let Err(err) = switch_store.load() {
             tracing::warn!(error = %err, "加载按群开关失败，按空表处理");
         }
-        Ok(Self::new(client, config, coordinator, health, switch_store))
+        let inbox = inbox::UpdateInbox::load(&config.download_dir);
+        Ok(Self::new(client, config, coordinator, health, switch_store, inbox))
     }
 }
 
@@ -111,15 +116,17 @@ pub fn recover(state: &AppState) {
     }
 }
 
-// 长轮询主循环：offset 推进，处理命令/白名单/文件消息。
-// 需求：单条下载并发执行，主循环不等待；失败 3 秒重试，不退出进程。
+// 长轮询主循环：收 update → 先落盘 → 再推进 offset（向 Telegram 确认）→ 处理。
+// 需求：Bot API 一旦确认（offset 推进）就不再返回该 update，先落盘再确认才能防丢；
+//       重启后从上次 offset 继续拉取，并重放未处理完的 update。失败 3 秒重试，不退出进程。
 pub async fn run_loop(state: AppState) {
-    let mut offset: i64 = 0;
+    // 启动重放：上次进程落盘但没处理完的 update（崩溃/被杀场景）。
+    replay_pending(&state);
     loop {
         let updates = match api::get_updates(
             &state.client,
             &state.config.base,
-            offset,
+            state.inbox.offset(),
             state.config.poll_timeout,
         )
         .await
@@ -132,17 +139,29 @@ pub async fn run_loop(state: AppState) {
             }
         };
         let empty = Vec::new();
-        for update in updates.as_array().unwrap_or(&empty) {
-            let update_id = update
-                .get("update_id")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            if update_id >= offset {
-                offset = update_id + 1;
-            }
-            let Some(msg) = update.get("message") else { continue };
-            handle_message(&state, msg);
+        let batch = updates.as_array().unwrap_or(&empty);
+        // 先落盘（原子写成功才推进 offset）；失败不确认，下轮 getUpdates 重取同一批。
+        if !batch.is_empty() && !state.inbox.record(batch) {
+            tracing::warn!("消息落盘失败，本轮不确认（下轮重试）");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            continue;
         }
+        replay_pending(&state);
+    }
+}
+
+// 处理收件箱里所有尚未处理的 update（按落盘顺序），逐条标记完成。
+// 需求：处理后再标记 done；若处理中崩溃，重启会重放该 update（可能重复但不丢）。
+fn replay_pending(state: &AppState) {
+    for update in state.inbox.pending() {
+        let update_id = update
+            .get("update_id")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if let Some(msg) = update.get("message") {
+            handle_message(state, msg);
+        }
+        state.inbox.mark_done(update_id);
     }
 }
 
@@ -247,6 +266,7 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
         file_unique_id: meta.file_unique_id.clone(),
         message_id,
         chat_id: Some(chat_id), // 记录来源群，恢复完成时据此删消息/发回复
+        size: meta.file_size,   // 大小分流依据（Bot API 视角的文件大小）
         name: meta.name.clone(),
         save_path: save_path.to_string_lossy().to_string(),
     };

@@ -451,6 +451,13 @@ fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
+// 大小分流判定：已知超过 Bot API 上限（20MB）→ 跳过 Bot API 直接走解析站；
+// 小文件或大小未知 → 先走 Bot API（不占解析队列）。
+fn skip_bot_api_for(known_size: Option<u64>) -> bool {
+    const BOT_API_FILE_LIMIT: u64 = 20 * 1024 * 1024;
+    known_size.map(|n| n > BOT_API_FILE_LIMIT).unwrap_or(false)
+}
+
 // 统一下载入口。
 // 需求：小文件直接下，大文件给出可手动下载的线索；调用方不关心走哪条通道。
 // 通道探测顺序（信息量从高到低）：
@@ -464,6 +471,7 @@ pub async fn download(
     file_id: &str,
     unique_id: &str,
     message_id: i64,
+    known_size: Option<u64>,
     public_username: &str,
     resolver_sites: &[ResolverSite],
     health: &ResolverHealth,
@@ -473,9 +481,27 @@ pub async fn download(
     save_path: &Path,
     _resume: bool,
 ) -> AnyResult<DownloadOutcome> {
+    // 大小分流：已知超过 Bot API 上限（getFile 仅支持 ≤20MB）的大文件，
+    // 直接跳过 Bot API 走解析站——避免大文件白试一次 getFile 并堵在解析队列；
+    // 小文件与未知大小仍先走 Bot API（小文件直接下完，不占解析队列）。
+    // 需求：批量转发时小文件不再排队等大文件解析，大小由消息本身决定。
+    let skip_bot_api = skip_bot_api_for(known_size);
+    if skip_bot_api {
+
+        tracing::info!(
+            channel = "resolver",
+            size_bytes = known_size.unwrap_or(0),
+            "已知大文件，跳过 Bot API 直接走解析站"
+        );
+    }
     // 通道 1：Bot API 直下。
     // 思路：命中即返回；失败（大文件/网络抖动）不在此处定性，交给后续通道兜底。
-    match api::download_file(client, api_base, file_id, save_path).await {
+    let bot_api_result = if skip_bot_api {
+        Err(anyhow!("file is too big: {} bytes", known_size.unwrap_or(0)))
+    } else {
+        api::download_file(client, api_base, file_id, save_path).await
+    };
+    match bot_api_result {
         Ok(size) => {
             tracing::info!(channel = "bot_api", "下载路径");
             return Ok(DownloadOutcome::Downloaded(size));
@@ -1415,6 +1441,14 @@ mod tests {
     }
 
     // ready 判定：只有 ready=true 才算就绪（响应不含直链，真实文件用原 download URL 重取）。
+    #[test]
+    fn size_split_routes_large_around_bot_api() {
+        assert!(!super::skip_bot_api_for(None));
+        assert!(!super::skip_bot_api_for(Some(1024)));
+        assert!(!super::skip_bot_api_for(Some(20 * 1024 * 1024)));
+        assert!(super::skip_bot_api_for(Some(20 * 1024 * 1024 + 1)));
+    }
+
     #[test]
     fn parsed_ready_detects_ready_state() {
         assert!(super::parsed_ready(r#"{"ready":true,"state":"idle","reason":"ok"}"#));

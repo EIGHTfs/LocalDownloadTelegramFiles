@@ -87,6 +87,7 @@ async fn process_task(
         &task.file_id,
         &task.file_unique_id,
         task.message_id,
+        task.size,
         &config.public_group_username,
         &config.resolver_sites,
         health,

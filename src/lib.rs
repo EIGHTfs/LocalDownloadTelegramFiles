@@ -7,6 +7,7 @@ pub mod api;
 pub mod config;
 pub mod dedup;
 pub mod error_policy;
+pub mod inbox;
 pub mod large_file;
 pub mod message;
 pub mod message_policy;

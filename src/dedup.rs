@@ -24,6 +24,9 @@ pub struct PendingTask {
     pub message_id: i64,
     // 群 id：恢复任务据此删消息/发状态回复；None=旧记录无此字段（恢复时不删不回，兼容）。
     pub chat_id: Option<i64>,
+    // 消息里的文件大小（Bot API 视角）：用于大小分流——小文件直接走 Bot API，
+    // 大文件跳过 Bot API 直接走解析站；None=未知（按老流程两通道都试）。
+    pub size: Option<u64>,
     pub name: String,
     pub save_path: String,
 }
@@ -157,6 +160,7 @@ fn parse_pending(value: &Value) -> Option<PendingTask> {
         file_unique_id: value.get("file_unique_id")?.as_str()?.to_string(),
         message_id: value.get("message_id")?.as_i64()?,
         chat_id: value.get("chat_id").and_then(Value::as_i64),
+        size: value.get("size").and_then(Value::as_u64).filter(|n| *n > 0),
         name: value.get("name")?.as_str()?.to_string(),
         save_path: value.get("save_path")?.as_str()?.to_string(),
     })
@@ -236,6 +240,7 @@ fn save_state(
             "file_unique_id": task.file_unique_id,
             "message_id": task.message_id,
             "chat_id": task.chat_id,
+            "size": task.size,
             "name": task.name,
             "save_path": task.save_path,
         }));
@@ -439,12 +444,12 @@ impl DownloadCoordinator {
         self.release_lock(uid);
     }
 
-    // 下载失败：清 pending（下次可重试）、释放锁。
+    // 下载失败：保留 pending（供重启后自动重试），只释放锁。
+    // 需求：Bot API 无历史消息接口，失败消息无法靠"下次转发"找回；
+    //       状态表是唯一任务清单，失败后必须留着，重启 recoverable_tasks 才能扫到并续传。
+    // .part 与直链缓存同时保留，续传从断点接。
     pub fn mark_failed(&self, uid: &str) {
-        {
-            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            pending.remove(uid);
-        }
+        // 不删 pending——保留完整任务上下文供恢复。
         self.flush();
         self.release_lock(uid);
     }
@@ -531,6 +536,7 @@ mod tests {
             file_unique_id: uid.to_string(),
             message_id: 36,
             chat_id: Some(-1001234567890),
+            size: None,
             name: "a.zip".to_string(),
             save_path: "downloads/a.zip".to_string(),
         }
