@@ -6,6 +6,86 @@ use anyhow::{anyhow, Context, Result};
 use crate::message_policy::{MessagePolicy, StatusReplyKind};
 use crate::pending_deletes::{now_unix_secs, PendingDelete, PendingDeleteStore};
 use serde_json::{json, Value};
+use std::time::Duration;
+
+// Telegram API 按 chat 节流：官方限制为群组约 20 条/分钟（单聊约 1 条/秒），
+// sendMessage/deleteMessage 等写请求共享额度；一次性转发几百个文件会瞬间打出几百条 → 429。
+// 需求：所有发往 Telegram 的写请求统一走节流——同一 chat 固定间隔串行；遇到 429 按
+//       parameters.retry_after 退避后重试，不再"猛发后丢了就算"。
+// 思路：全局异步 Mutex 保护 每 chat 上次发送时刻（last+3s 间隔）；在锁内完成请求与重试。
+const TELEGRAM_CHAT_MIN_GAP: Duration = Duration::from_millis(3000);
+const TELEGRAM_MAX_ATTEMPTS: u32 = 6;
+
+static TELEGRAM_GATE: std::sync::OnceLock<
+    tokio::sync::Mutex<std::collections::HashMap<i64, tokio::time::Instant>>,
+> = std::sync::OnceLock::new();
+
+// 解析 429 响应里的 retry_after（秒）；缺省返回 None。
+fn retry_after_secs(parsed: &Value) -> Option<u64> {
+    parsed
+        .get("parameters")
+        .and_then(|p| p.get("retry_after"))
+        .and_then(Value::as_u64)
+}
+
+// 统一发请求：串行节流 + 429 退避重试；返回解析后的 JSON（已确认 ok=true）。
+async fn telegram_post(
+    client: &reqwest::Client,
+    url: &str,
+    body: &Value,
+    api_name: &str,
+    chat_id: i64,
+) -> Result<Value> {
+    let gate = TELEGRAM_GATE.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut per_chat = gate.lock().await;
+    let mut last_failure: Option<String> = None;
+    for attempt in 1..=TELEGRAM_MAX_ATTEMPTS {
+        if let Some(prev) = per_chat.get(&chat_id).copied() {
+            let next_allowed = prev + TELEGRAM_CHAT_MIN_GAP;
+            if tokio::time::Instant::now() < next_allowed {
+                tokio::time::sleep_until(next_allowed).await;
+            }
+        }
+        let response = client
+            .post(url)
+            .json(body)
+            .send()
+            .await
+            .with_context(|| format!("{} 请求失败", api_name))?;
+        let text = response
+            .text()
+            .await
+            .with_context(|| format!("读取 {} 响应失败", api_name))?;
+        per_chat.insert(chat_id, tokio::time::Instant::now());
+        let parsed: Value =
+            serde_json::from_str(&text).with_context(|| format!("{} 响应不是合法 JSON", api_name))?;
+        if parsed.get("ok") == Some(&Value::Bool(true)) {
+            return Ok(parsed);
+        }
+        let code = parsed.get("error_code").and_then(Value::as_u64).unwrap_or(0);
+        if code == 429 {
+            let wait = retry_after_secs(&parsed).unwrap_or(2);
+            tracing::warn!(
+                api = api_name,
+                attempt,
+                retry_after_secs = wait,
+                "Telegram 限流（429），等待后重试"
+            );
+            last_failure = Some(text.clone());
+            if attempt < TELEGRAM_MAX_ATTEMPTS {
+                tokio::time::sleep(Duration::from_secs(wait + 1)).await;
+                continue;
+            }
+        }
+        return Err(anyhow!("{} 返回错误: {}", api_name, text));
+    }
+    Err(anyhow!(
+        "{} 重试 {} 次仍失败: {}",
+        api_name,
+        TELEGRAM_MAX_ATTEMPTS,
+        last_failure.unwrap_or_default()
+    ))
+}
 
 // 状态回复的统一删除任务：正常 30s 定时与重启恢复都走这里，保证删除后从待删清单移除。
 // 需求意图：删除成功/失败（消息已不存在）都要清掉清单条目，否则重启恢复会反复尝试；
@@ -214,17 +294,7 @@ pub async fn send_message(
     if let Some(message_id) = reply_to {
         body["reply_to_message_id"] = json!(message_id);
     }
-    let response = client
-        .post(&url)
-        .json(&body)
-        .send()
-        .await
-        .context("sendMessage 请求失败")?;
-    let body = response.text().await.context("读取 sendMessage 响应失败")?;
-    let parsed: Value = serde_json::from_str(&body).context("sendMessage 响应不是合法 JSON")?;
-    if parsed.get("ok") != Some(&Value::Bool(true)) {
-        return Err(anyhow!("sendMessage 返回错误: {}", body));
-    }
+    let parsed = telegram_post(client, &url, &body, "sendMessage", chat_id).await?;
     // 返回新消息的 id，供调用方安排定时删除（状态回复 30s 自毁）。
     parsed
         .get("result")
@@ -243,16 +313,29 @@ pub async fn delete_message(
     message_id: i64,
 ) -> Result<()> {
     let url = format!("{}/deleteMessage", base);
-    let response = client
-        .post(&url)
-        .json(&json!({ "chat_id": chat_id, "message_id": message_id }))
-        .send()
-        .await
-        .context("deleteMessage 请求失败")?;
-    let body = response.text().await.context("读取 deleteMessage 响应失败")?;
-    let parsed: Value = serde_json::from_str(&body).context("deleteMessage 响应不是合法 JSON")?;
-    if parsed.get("ok") != Some(&Value::Bool(true)) {
-        return Err(anyhow!("deleteMessage 返回错误: {}", body));
-    }
+    telegram_post(
+        client,
+        &url,
+        &json!({ "chat_id": chat_id, "message_id": message_id }),
+        "deleteMessage",
+        chat_id,
+    )
+    .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod throttle_tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_parsed_from_429_body() {
+        let body: Value = serde_json::from_str(
+            r#"{"ok":false,"error_code":429,"parameters":{"retry_after":42}}"#,
+        )
+        .unwrap();
+        assert_eq!(retry_after_secs(&body), Some(42));
+        let body2: Value = serde_json::from_str(r#"{"ok":false,"error_code":400}"#).unwrap();
+        assert_eq!(retry_after_secs(&body2), None);
+    }
 }
