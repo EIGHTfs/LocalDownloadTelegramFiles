@@ -32,10 +32,19 @@ pub fn spawn_task(
     tokio::spawn(
         async move {
             tracing::info!(?save_path, "下载任务开始");
-            process_task(&client, &config, &health, &coordinator, &task, &save_path, resume).await;
-            // 下载成功后按配置删消息；失败（需手动下载）时保留消息供用户重试。
+            let downloaded = process_task(&client, &config, &health, &coordinator, &task, &save_path, resume).await;
+            // 下载成功后按配置删消息；失败时保留消息供用户重试。
             if let Some(chat_id) = chat_id {
-                if config.delete_after && coordinator.is_done(&task.file_unique_id) {
+                // 状态回复：无论成功失败都给用户一个明确反馈，挂原消息下方便对应。
+                let reply = if downloaded {
+                    format!("已完成下载: {}", task.name)
+                } else {
+                    format!("下载失败，消息已保留待重试: {}", task.name)
+                };
+                if let Err(err) = api::send_message(&client, &config.base, chat_id, &reply, Some(task.message_id)).await {
+                    tracing::warn!(error = %err, "发送下载状态回复失败");
+                }
+                if config.delete_after && downloaded && coordinator.is_done(&task.file_unique_id) {
                     match api::delete_message(&client, &config.base, chat_id, task.message_id).await {
                         Ok(()) => tracing::info!("消息已删除"),
                         Err(err) => tracing::warn!(error = %err, "删除消息失败"),
@@ -59,7 +68,7 @@ async fn process_task(
     task: &dedup::PendingTask,
     save_path: &std::path::Path,
     resume: bool,
-) {
+) -> bool {
     let outcome = match large_file::download(
         client,
         &config.base,
@@ -96,10 +105,12 @@ async fn process_task(
         large_file::DownloadOutcome::Downloaded(size) => {
             tracing::info!(size_bytes = size, "下载完成");
             coordinator.mark_done(&task.file_unique_id);
+            true
         }
         large_file::DownloadOutcome::NeedsManual { url, reason } => {
             tracing::warn!(reason = %reason, url = ?url, "下载失败，保留消息待手动处理");
             coordinator.mark_failed(&task.file_unique_id);
+            false
         }
     }
 }

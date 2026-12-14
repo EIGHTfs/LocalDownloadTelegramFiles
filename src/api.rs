@@ -97,18 +97,23 @@ pub async fn download_file(
 }
 
 // 发送一条文本消息。
-// 需求：/mychatid 命令要把当前群 id 回复给用户，方便其加入白名单。
-// 思路：调 sendMessage；回复失败只告警，不影响主循环。
+// 需求：/mychatid 回复、下载状态回复（已添加/已完成/跳过重复）都走这里。
+// 思路：reply_to 为 Some 时挂到原消息下，状态回复一眼能对应到哪个转发文件。
 pub async fn send_message(
     client: &reqwest::Client,
     base: &str,
     chat_id: i64,
     text: &str,
+    reply_to: Option<i64>,
 ) -> Result<()> {
     let url = format!("{}/sendMessage", base);
+    let mut body = json!({ "chat_id": chat_id, "text": text });
+    if let Some(message_id) = reply_to {
+        body["reply_to_message_id"] = json!(message_id);
+    }
     let response = client
         .post(&url)
-        .json(&json!({ "chat_id": chat_id, "text": text }))
+        .json(&body)
         .send()
         .await
         .context("sendMessage 请求失败")?;

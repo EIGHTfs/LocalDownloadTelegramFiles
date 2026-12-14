@@ -143,7 +143,7 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
             let base = state.config.base.clone();
             tokio::spawn(
                 async move {
-                    if let Err(err) = api::send_message(&client, &base, chat_id, &reply).await {
+                    if let Err(err) = api::send_message(&client, &base, chat_id, &reply, None).await {
                         tracing::warn!(error = %err, "回复 /mychatid 失败");
                     }
                 }
@@ -186,11 +186,15 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
     let (acquired, resume) = state.coordinator.try_acquire(&task);
     if !acquired {
         tracing::info!("跳过（已完成或正在下载中）");
+        // 重复转发也给用户明确反馈：文件已下载/正在下载，无需重复处理。
+        spawn_status_reply(state, chat_id, message_id, format!("⏭️ 文件已下载/处理中，跳过重复: {}", meta.name));
         return false;
     }
     if resume {
         tracing::info!("检测到中断残留，续传");
     }
+    // 新任务：先回执"已添加下载"，完成后 tasks.rs 会再回执"已完成/失败"。
+    spawn_status_reply(state, chat_id, message_id, format!("📥 已添加下载: {}", meta.name));
     tasks::spawn_task(
         state.client.clone(),
         state.config.clone(),
@@ -202,4 +206,20 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
         Some(chat_id),
     );
     true
+}
+
+// 异步发送一条状态回复并挂到原消息下。
+// 需求：转发文件后立即给用户反馈（已添加/跳过重复/已完成），不用去翻日志。
+// 思路：spawn 异步发送，不阻塞主循环；失败只记日志，不影响下载主流程。
+fn spawn_status_reply(state: &AppState, chat_id: i64, message_id: i64, text: String) {
+    let client = state.client.clone();
+    let base = state.config.base.clone();
+    tokio::spawn(
+        async move {
+            if let Err(err) = api::send_message(&client, &base, chat_id, &text, Some(message_id)).await {
+                tracing::warn!(error = %err, "发送状态回复失败");
+            }
+        }
+        .instrument(tracing::info_span!("status_reply", chat_id, message_id)),
+    );
 }
