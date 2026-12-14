@@ -31,7 +31,7 @@ pub fn spawn_task(
     );
     tokio::spawn(
         async move {
-            tracing::info!(?save_path, "下载任务开始");
+            tracing::info!(save_path = %save_path.display(), "下载任务开始");
             let downloaded = process_task(&client, &config, &health, &coordinator, &task, &save_path, resume).await;
             // 下载成功后按配置删消息；失败时保留消息供用户重试。
             if let Some(chat_id) = chat_id {
@@ -119,7 +119,7 @@ async fn process_task(
             true
         }
         large_file::DownloadOutcome::NeedsManual { url, reason } => {
-            tracing::warn!(reason = %reason, url = ?url, "下载失败，保留消息待手动处理");
+            tracing::warn!(reason = %reason, url = url.as_deref().unwrap_or(""), "下载失败，保留消息待手动处理");
             coordinator.mark_failed(&task.file_unique_id);
             false
         }

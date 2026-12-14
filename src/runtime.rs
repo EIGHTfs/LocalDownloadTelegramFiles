@@ -216,10 +216,20 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
         return false;
     }
 
+    let size_hint = msg
+        .get("document")
+        .and_then(|d| d.get("file_size"))
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            msg.get("video")
+                .and_then(|v| v.get("file_size"))
+                .and_then(|v| v.as_u64())
+        });
+    // 日志里只记数值，不输出 Some(...) 这种 Debug 噪音；0 表示消息没带 size_hint。
     tracing::info!(
         file = %meta.name,
         unique_id = %meta.file_unique_id,
-        size_hint = ?msg.get("document").and_then(|d| d.get("file_size")).and_then(|v| v.as_u64()).or_else(|| msg.get("video").and_then(|d| d.get("file_size")).and_then(|v| v.as_u64())),
+        size_hint = size_hint.unwrap_or(0),
         "收到文件消息"
     );
 

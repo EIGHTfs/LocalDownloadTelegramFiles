@@ -595,8 +595,8 @@ pub async fn download(
                             channel = "resolver",
                             site = %base,
                             part_size,
-                            expected_size = ?expected_size,
-                            last_expected_size = ?last_expected_size,
+                            expected_size = expected_size.unwrap_or(0),
+                            last_expected_size = last_expected_size.unwrap_or(0),
                             "换站大小不一致，清空 .part 从头下载"
                         );
                         let _ = std::fs::remove_file(&part_path_for(save_path));
@@ -747,6 +747,10 @@ async fn download_via_curl_blocking(
     let owned_url = direct_url.to_string();
     let owned_save_path = save_path.to_path_buf();
     let owned_site = site.to_string();
+    // 直链落盘：拿到真实直链后写到下载文件旁的 .url 文件，供手动续传/复制。
+    // 需求：完整 URL（含 token）不进日志，手动复制改看 .url 文件；失败也不删（保留供续传）。
+    // 覆盖写：每次拿到新直链都更新；写失败只告警不中断下载（诊断增强不影响业务）。
+    write_direct_url_file(save_path, direct_url);
     // url_host 只取直链主机（不带 token/签名），供日志按站统计。
     let url_host = extract_url_host(direct_url);
     // 开始尝试：合并原"解析通道成功/解析出直链/curl 开始下载"三条流水账为一条语义事件。
@@ -957,6 +961,21 @@ fn part_file_size(part_path: &Path) -> Option<u64> {
 }
 
 // 下载文件的 .part 路径与最终文件名同目录，便于 rename 提交。
+// 直链旁路文件：与下载文件同目录、同文件名加 .url 后缀（例 movie.zip → movie.zip.url）。
+// 需求：完整直链（含 token/签名）不进常规日志，手动续传/复制时直接看这个文件；
+//       内容只有 URL 一行，覆盖写；失败不清空（保留供续传），写失败只告警不中断下载。
+fn direct_url_path_for(save_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.url", save_path.to_string_lossy()))
+}
+
+fn write_direct_url_file(save_path: &Path, direct_url: &str) {
+    let url_path = direct_url_path_for(save_path);
+    if let Err(err) = std::fs::write(&url_path, format!("{}\n", direct_url)) {
+        // URL 绝不进日志（含 token），只记路径与错误，绝不记 URL 内容。
+        tracing::warn!(?url_path, error = %err, "写直链 .url 文件失败");
+    }
+}
+
 fn part_path_for(save_path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.part", save_path.to_string_lossy()))
 }
@@ -1031,6 +1050,39 @@ fn part_file_size_for_path(save_path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // 直链落盘：路径是 save_path 同目录同文件名 + .url；内容仅 URL 一行；覆盖写。
+    // 需求：手动续传/复制时直接看 .url，不依赖日志（URL 含 token 不进常规日志）。
+    #[test]
+    fn direct_url_file_is_written_beside_save_path_and_overwritten() {
+        let root = std::env::temp_dir().join(format!(
+            "tg-dl-url-file-test-{}-{}",
+            std::process::id(),
+            TEST_URL_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("创建临时目录失败");
+
+        let save_path = root.join("protected.zip");
+        let url_path = direct_url_path_for(&save_path);
+        assert_eq!(url_path, root.join("protected.zip.url"));
+
+        let first_url = "https://dl.example/file?token=SECRET_ONE_-";
+        write_direct_url_file(&save_path, first_url);
+        let content = std::fs::read_to_string(&url_path).expect(".url 文件应存在");
+        assert_eq!(content.trim_end(), first_url, "内容应只有直链一行");
+        assert_eq!(content.lines().count(), 1, "不应有多余行");
+
+        let second_url = "https://dl.example/file?token=SECRET_TWO_-";
+        write_direct_url_file(&save_path, second_url);
+        let content = std::fs::read_to_string(&url_path).expect(".url 文件应仍存在");
+        assert_eq!(content.trim_end(), second_url, "覆盖写应更新为最新直链");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    static TEST_URL_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
     // username 带 @ 前缀要去掉，message_id 原样进 URL。
     #[test]
