@@ -1,0 +1,15 @@
+{
+  "delete_original": {
+    "downloaded": true,
+    "failed": false,
+    "skipped_duplicate": false,
+    "switch_off": false
+  },
+  "status_reply_ttl_secs": {
+    "added": 30,
+    "completed": 30,
+    "failed": 0,
+    "skipped_duplicate": 0,
+    "switch_command": 30
+  }
+}

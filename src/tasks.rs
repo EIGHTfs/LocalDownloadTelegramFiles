@@ -3,8 +3,8 @@
 //       message_id/unique_id 的 tracing Span，日志能按任务过滤排查。
 // 思路：tokio::spawn fire-and-forget；状态更新与删消息都在任务内完成；主循环只派发。
 
-use local_download_telegram_files::{api, dedup, large_file};
-use local_download_telegram_files::config::Config;
+use local_download_telegram_files::message_policy::{MessagePolicy, StatusReplyKind};
+use local_download_telegram_files::{api, config::Config, dedup, large_file};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -35,22 +35,34 @@ pub fn spawn_task(
             let downloaded = process_task(&client, &config, &health, &coordinator, &task, &save_path, resume).await;
             // 下载成功后按配置删消息；失败时保留消息供用户重试。
             if let Some(chat_id) = chat_id {
-                // 状态回复：无论成功失败都给用户一个明确反馈，挂原消息下方便对应。
+                // 状态回复：按结果类型给 kind（失败类可配置为 0 秒=不发送），文案保持脱敏不变。
+                let kind = if downloaded {
+                    StatusReplyKind::Completed
+                } else {
+                    StatusReplyKind::Failed
+                };
                 let reply = if downloaded {
                     format!("已完成下载: {}", task.name)
                 } else {
                     format!("下载失败，消息已保留待重试: {}", task.name)
                 };
-                if let Err(err) = api::send_ephemeral_status(&client, &config.base, chat_id, Some(task.message_id), &reply).await {
+                if let Err(err) = api::send_ephemeral_status(&client, &config.base, chat_id, Some(task.message_id), &reply, kind).await {
                     tracing::warn!(error = %err, "发送下载状态回复失败");
                 }
-                if config.delete_after && downloaded && coordinator.is_done(&task.file_unique_id) {
+                // delete_after 是总开关（DELETE_AFTER_DOWNLOAD），总开关开时再按结果类型查策略。
+                // 需求意图：以后改"失败也删"只改配置不改代码；skipped_duplicate 不进本分支。
+                let delete_allowed = if downloaded {
+                    MessagePolicy::global().delete_original(StatusReplyKind::Completed)
+                } else {
+                    MessagePolicy::global().delete_original(StatusReplyKind::Failed)
+                };
+                if config.delete_after && delete_allowed && coordinator.is_done(&task.file_unique_id) {
                     match api::delete_message(&client, &config.base, chat_id, task.message_id).await {
                         Ok(()) => tracing::info!("消息已删除"),
                         Err(err) => tracing::warn!(error = %err, "删除消息失败"),
                     }
                 } else {
-                    tracing::info!("保留消息（下载失败或配置为不删除）");
+                    tracing::info!("保留消息（下载失败、策略不允许删除或配置为不删除）");
                 }
             }
         }

@@ -4,6 +4,7 @@
 //       run_loop 用 offset 推进；/mychatid 在白名单之前（未授权群也能查 id），
 //       /switch 在白名单之后、文件处理之前（只有白名单群能切换开关）。
 
+use local_download_telegram_files::message_policy::StatusReplyKind;
 use crate::tasks;
 use local_download_telegram_files::{api, dedup, large_file, message, switches};
 use local_download_telegram_files::config::Config;
@@ -162,7 +163,7 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
             let base = state.config.base.clone();
             tokio::spawn(
                 async move {
-                    if let Err(err) = api::send_ephemeral_status(&client, &base, chat_id, None, &reply).await {
+                    if let Err(err) = api::send_ephemeral_status(&client, &base, chat_id, None, &reply, StatusReplyKind::SwitchCommand).await {
                         tracing::warn!(error = %err, "回复 /mychatid 失败");
                     }
                 }
@@ -211,7 +212,7 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
     // 需求：关闭期间的消息不补处理（不回溯），直接跳过。
     if !state.switches.is_on(chat_id) {
         tracing::info!(chat_id, "自动下载已关闭，跳过文件消息");
-        spawn_status_reply(state, chat_id, message_id, "自动下载已关闭，已跳过".to_string());
+        spawn_status_reply(state, chat_id, message_id, "自动下载已关闭，已跳过".to_string(), StatusReplyKind::SwitchCommand);
         return false;
     }
 
@@ -241,14 +242,29 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
     if !acquired {
         tracing::info!("跳过（已完成或正在下载中）");
         // 重复转发也给用户明确反馈：文件已下载/正在下载，无需重复处理。
-        spawn_status_reply(state, chat_id, message_id, format!("⏭️ 文件已下载/处理中，跳过重复: {}", meta.name));
+        spawn_status_reply(state, chat_id, message_id, format!("⏭️ 文件已下载/处理中，跳过重复: {}", meta.name), StatusReplyKind::SkippedDuplicate);
+        // 跳过重复消息时是否删原消息：delete_after 总开关 + 策略 skipped_duplicate 决定。
+        // 需求意图：配置允许时避免重复消息留在群里；默认 false 不改既有行为。
+        if state.config.delete_after
+            && local_download_telegram_files::message_policy::MessagePolicy::global()
+                .delete_original(StatusReplyKind::SkippedDuplicate)
+        {
+            let client = state.client.clone();
+            let base = state.config.base.clone();
+            tokio::spawn(async move {
+                match api::delete_message(&client, &base, chat_id, message_id).await {
+                    Ok(()) => tracing::info!(message_id, "已删除重复消息的原消息"),
+                    Err(err) => tracing::warn!(message_id, error = %err, "删除重复消息的原消息失败"),
+                }
+            });
+        }
         return false;
     }
     if resume {
         tracing::info!("检测到中断残留，续传");
     }
     // 新任务：先回执"已添加下载"，完成后 tasks.rs 会再回执"已完成/失败"。
-    spawn_status_reply(state, chat_id, message_id, format!("📥 已添加下载: {}", meta.name));
+    spawn_status_reply(state, chat_id, message_id, format!("📥 已添加下载: {}", meta.name), StatusReplyKind::Added);
     tasks::spawn_task(
         state.client.clone(),
         state.config.clone(),
@@ -265,12 +281,12 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
 // 异步发送一条状态回复并挂到原消息下。
 // 需求：转发文件后立即给用户反馈（已添加/跳过重复/已完成），不用去翻日志。
 // 思路：spawn 异步发送，不阻塞主循环；失败只记日志，不影响下载主流程。
-fn spawn_status_reply(state: &AppState, chat_id: i64, message_id: i64, text: String) {
+fn spawn_status_reply(state: &AppState, chat_id: i64, message_id: i64, text: String, kind: StatusReplyKind) {
     let client = state.client.clone();
     let base = state.config.base.clone();
     tokio::spawn(
         async move {
-            if let Err(err) = api::send_ephemeral_status(&client, &base, chat_id, Some(message_id), &text).await {
+            if let Err(err) = api::send_ephemeral_status(&client, &base, chat_id, Some(message_id), &text, kind).await {
                 tracing::warn!(error = %err, "发送状态回复失败");
             }
         }
@@ -301,7 +317,7 @@ async fn handle_switch_command(
         } else {
             "本群自动下载：关闭（默认）"
         };
-        api::send_ephemeral_status(client, base, chat_id, Some(message_id), reply).await?;
+        api::send_ephemeral_status(client, base, chat_id, Some(message_id), reply, StatusReplyKind::SwitchCommand).await?;
         return Ok(());
     }
     if action != "on" && action != "off" {
@@ -311,6 +327,7 @@ async fn handle_switch_command(
             chat_id,
             Some(message_id),
             "用法：/switch on｜/switch off｜/switch（查询）",
+            StatusReplyKind::SwitchCommand,
         )
         .await?;
         return Ok(());
@@ -322,12 +339,12 @@ async fn handle_switch_command(
         .and_then(|user| user.get("id"))
         .and_then(Value::as_i64)
     else {
-        api::send_ephemeral_status(client, base, chat_id, Some(message_id), "无法识别发送者，切换失败").await?;
+        api::send_ephemeral_status(client, base, chat_id, Some(message_id), "无法识别发送者，切换失败", StatusReplyKind::SwitchCommand).await?;
         return Ok(());
     };
     let is_admin = is_chat_admin(client, base, chat_id, sender_id).await?;
     if !is_admin {
-        api::send_ephemeral_status(client, base, chat_id, Some(message_id), "仅群管理员可切换自动下载开关").await?;
+        api::send_ephemeral_status(client, base, chat_id, Some(message_id), "仅群管理员可切换自动下载开关", StatusReplyKind::SwitchCommand).await?;
         return Ok(());
     }
 
@@ -338,7 +355,7 @@ async fn handle_switch_command(
     } else {
         "本群自动下载已关闭"
     };
-    api::send_ephemeral_status(client, base, chat_id, Some(message_id), reply).await?;
+    api::send_ephemeral_status(client, base, chat_id, Some(message_id), reply, StatusReplyKind::SwitchCommand).await?;
     Ok(())
 }
 

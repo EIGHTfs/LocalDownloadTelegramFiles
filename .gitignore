@@ -14,6 +14,7 @@ config/*.yaml
 config/switches.json
 config/resolvers.json
 config/pending_deletes.json
+config/message_policy.json
 downloads/
 
 # 构建工具链（用户态 gcc sysroot、deb 缓存、代理/编译器二进制）——体积大且平台相关，不入库

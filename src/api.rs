@@ -3,12 +3,9 @@
 // 思路：每个方法对应一个 Bot API 端点，统一用 rustls 的 reqwest client，统一解析 ok 字段与错误体。
 
 use anyhow::{anyhow, Context, Result};
+use crate::message_policy::{MessagePolicy, StatusReplyKind};
 use crate::pending_deletes::{now_unix_secs, PendingDelete, PendingDeleteStore};
 use serde_json::{json, Value};
-
-// 状态回复的存活时长：30 秒后自动删除，避免群里堆积机器人状态消息。
-const STATUS_REPLY_TTL: std::time::Duration = std::time::Duration::from_secs(30);
-const STATUS_REPLY_TTL_SECS: i64 = 30;
 
 // 状态回复的统一删除任务：正常 30s 定时与重启恢复都走这里，保证删除后从待删清单移除。
 // 需求意图：删除成功/失败（消息已不存在）都要清掉清单条目，否则重启恢复会反复尝试；
@@ -36,24 +33,37 @@ fn spawn_ephemeral_delete(
     });
 }
 
-// 发送一条"会自毁"的状态回复：发出后 30 秒自动删除该消息。
-// 需求：每个转发文件都有状态反馈，但不想让群聊里堆积这些临时消息。
-// 思路：sendMessage 拿到新消息 id → 登记到持久化清单 → spawn 延时任务调 deleteMessage 删除它；
-//       删除失败只告警（例如用户提前手删），不影响主流程。
+// 发送一条"会自毁"的状态回复：按 kind 查策略 TTL，0 秒则不发送。
+// 需求：每类状态回复存活时间可配置（failed=0 可完全不发失败提示），缺省 30 秒自毁零破坏。
+// 思路：先查 MessagePolicy::global() 的 TTL → 0 直接 Ok（不触发任何 HTTP）→
+//       否则 sendMessage 拿 id → 按 TTL 登记持久化清单 → spawn 定时删除。
 pub async fn send_ephemeral_status(
     client: &reqwest::Client,
     base: &str,
     chat_id: i64,
     reply_to: Option<i64>,
     text: &str,
+    kind: StatusReplyKind,
 ) -> Result<()> {
+    let ttl_secs = MessagePolicy::global().status_reply_ttl_secs(kind);
+    if MessagePolicy::global().should_skip_status_reply(kind) {
+        tracing::info!(?kind, "状态回复按策略跳过发送（TTL=0）");
+        return Ok(());
+    }
     let message_id = send_message(client, base, chat_id, text, reply_to).await?;
     let store = PendingDeleteStore::global();
-    let delete_at = now_unix_secs() + STATUS_REPLY_TTL_SECS;
+    let delete_at = now_unix_secs() + ttl_secs;
     if let Err(err) = store.add(PendingDelete { chat_id, message_id, delete_at }) {
         tracing::warn!(message_id, error = %err, "登记待删状态回复失败");
     }
-    spawn_ephemeral_delete(client, base, store, chat_id, message_id, STATUS_REPLY_TTL);
+    spawn_ephemeral_delete(
+        client,
+        base,
+        store,
+        chat_id,
+        message_id,
+        std::time::Duration::from_secs(ttl_secs as u64),
+    );
     Ok(())
 }
 
