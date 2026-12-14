@@ -33,10 +33,12 @@ fn spawn_ephemeral_delete(
     });
 }
 
-// 发送一条"会自毁"的状态回复：按 kind 查策略 TTL，0 秒则不发送。
+// 发送一条状态回复：按 kind 查策略 TTL，0 秒则不发送。
 // 需求：每类状态回复存活时间可配置（failed=0 可完全不发失败提示），缺省 30 秒自毁零破坏。
+//       失败/跳过重复的回复是硬编码例外：发送成功后常驻群里供事后查看，不安排任何自毁。
 // 思路：先查 MessagePolicy::global() 的 TTL → 0 直接 Ok（不触发任何 HTTP）→
-//       否则 sendMessage 拿 id → 按 TTL 登记持久化清单 → spawn 定时删除。
+//       否则 sendMessage 拿 id → 失败/跳过直接返回（不登记、不 spawn）→
+//       其余 kind 按 TTL 登记持久化清单 → spawn 定时删除。
 pub async fn send_ephemeral_status(
     client: &reqwest::Client,
     base: &str,
@@ -51,6 +53,14 @@ pub async fn send_ephemeral_status(
         return Ok(());
     }
     let message_id = send_message(client, base, chat_id, text, reply_to).await?;
+    // 失败/跳过重复的回复保留供事后查看：硬编码常驻，不读配置、不登记待删、不 spawn 删除任务。
+    // 需求意图：这两类回复是排查依据，用户要求留在群里；其余 kind 的 30s 自毁行为完全不变。
+    if matches!(
+        kind,
+        StatusReplyKind::Failed | StatusReplyKind::SkippedDuplicate
+    ) {
+        return Ok(());
+    }
     let store = PendingDeleteStore::global();
     let delete_at = now_unix_secs() + ttl_secs;
     if let Err(err) = store.add(PendingDelete { chat_id, message_id, delete_at }) {
