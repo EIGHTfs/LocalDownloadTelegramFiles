@@ -383,7 +383,7 @@ pub async fn download(
                         message_id,
                         "下载路径"
                     );
-                    match curl_download(proxy_url, &cached.url, save_path) {
+                    match download_via_curl_blocking(proxy_url, &cached.url, save_path).await {
                         Ok(bytes_written) => {
                             return Ok(DownloadOutcome::Downloaded(bytes_written));
                         }
@@ -402,7 +402,7 @@ pub async fn download(
                         partial_bytes = partial.partial_bytes,
                         "下载路径"
                     );
-                    match curl_download(proxy_url, &partial.url, save_path) {
+                    match download_via_curl_blocking(proxy_url, &partial.url, save_path).await {
                         Ok(bytes_written) => {
                             return Ok(DownloadOutcome::Downloaded(bytes_written));
                         }
@@ -450,7 +450,7 @@ pub async fn download(
                         "解析出直链 url={}",
                         direct
                     );
-                    match curl_download(proxy_url, &direct, save_path) {
+                    match download_via_curl_blocking(proxy_url, &direct, save_path).await {
                         Ok(bytes_written) => {
                             // 解析成功且下载完成：把直链与过期时刻存进缓存，下次同文件直接复用。
                             coordinator.save_link(cache_key, direct.clone(), expire_at);
@@ -493,6 +493,26 @@ pub async fn download(
             });
         }
     }
+}
+
+// 在阻塞线程池执行 curl，避免同步下载占住 tokio worker。
+// 需求：curl 的 Command::output() 会阻塞调用线程；下载直接跑在 worker 上时，
+//       多个大文件并发就能占满 worker，使定时删除/状态回复等异步任务无线程可用。
+// 思路：spawn_blocking 把阻塞调用交给独立阻塞线程池；参数先转成 owned 值再移入闭包，
+//       await 返回后错误分类、直链缓存、续传等原有逻辑保持不变。
+async fn download_via_curl_blocking(
+    proxy_url: &str,
+    direct_url: &str,
+    save_path: &Path,
+) -> AnyResult<usize> {
+    let owned_proxy = proxy_url.to_string();
+    let owned_url = direct_url.to_string();
+    let owned_save_path = save_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        curl_download(&owned_proxy, &owned_url, &owned_save_path)
+    })
+    .await
+    .context("curl 阻塞任务被取消")?
 }
 
 // 下载直链：委托给 curl 完成，传输中断时从 .part 断点续传而非从头下。

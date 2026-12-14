@@ -12,7 +12,9 @@ use local_download_telegram_files::api;
 use local_download_telegram_files::config::Config;
 use runtime::AppState;
 
-#[tokio::main]
+// worker 线程数显式设为 6（3 核的 2 倍）：curl 已移到 spawn_blocking 独立线程池，
+// 异步 worker 只跑解析/API 收发/定时删除；多留余量防止突发任务把 worker 占满。
+#[tokio::main(worker_threads = 6)]
 async fn main() -> Result<()> {
     // 日志 guard 必须存活到程序结束（无限循环内自然存活），否则后台写盘线程被关闭会丢日志。
     let _log_guard = logging::init_logging();
