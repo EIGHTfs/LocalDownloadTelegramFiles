@@ -492,13 +492,7 @@ pub async fn download(
                 // 换站字节流一致性：记录上一站给出的 size，供新站比较后决定是否清 .part 重下。
                 let mut last_expected_size: Option<u64> = None;
                 if let Some(cached) = coordinator.get_cached_link(cache_key) {
-                    tracing::info!(
-                        channel = "resolver",
-                        cache = "hit",
-                        site = "cached",
-                        message_id,
-                        "下载路径"
-                    );
+                    // 缓存命中：不再单独打"下载路径"，开始尝试事件里带 cache=hit 与站点信息。
                     match download_via_curl_blocking(
                         proxy_url,
                         &cached.url,
@@ -506,6 +500,11 @@ pub async fn download(
                         message_id,
                         "cached",
                         cached.size,
+                        "resolver",
+                        None,
+                        "hit",
+                        None,
+                        None,
                     ).await {
                         Ok(bytes_written) => {
                             return Ok(DownloadOutcome::Downloaded(bytes_written));
@@ -518,13 +517,7 @@ pub async fn download(
                 } else if let Some(partial) = coordinator.get_partial_link(cache_key) {
                     // 中断快照复用：重转/重启时没有成功缓存，就用上次断流前存下的直链接着下。
                     // 需求：.part 与直链要配对保留，否则用户重新转发只能从头下。
-                    tracing::info!(
-                        channel = "resolver",
-                        cache = "partial",
-                        message_id,
-                        partial_bytes = partial.partial_bytes,
-                        "下载路径"
-                    );
+                    // 部分缓存：partial_bytes 并入"开始下载尝试"日志，避免丢失续传诊断信息。
                     match download_via_curl_blocking(
                         proxy_url,
                         &partial.url,
@@ -532,6 +525,11 @@ pub async fn download(
                         message_id,
                         "partial",
                         partial.size,
+                        "resolver",
+                        None,
+                        "partial",
+                        None,
+                        Some(partial.partial_bytes),
                     ).await {
                         Ok(bytes_written) => {
                             return Ok(DownloadOutcome::Downloaded(bytes_written));
@@ -572,7 +570,7 @@ pub async fn download(
                         );
                         match resolve_via_site(client, &site, &telegram_link).await {
                             Ok((direct, expected_size)) => {
-                                tracing::info!(channel = "resolver", site = %base, priority, message_id, "解析通道成功");
+                                // "解析通道成功"已合并进下载阶段的"开始下载尝试"事件。
                                 (direct, expected_size, site.clone())
                             }
                             Err(parse_err) => {
@@ -609,15 +607,8 @@ pub async fn download(
 
                     let expire_at = extract_expire_at(&direct, None)
                         .unwrap_or_else(|| now_unix_secs() + DEFAULT_LINK_TTL_SECS);
-                    tracing::info!(
-                        channel = "resolver",
-                        site = %base,
-                        priority,
-                        message_id,
-                        expire_at,
-                        "解析出直链 url={}",
-                        direct
-                    );
+                    // "解析出直链"合并进"开始下载尝试"：完整 URL 只在 DEBUG 输出，
+                    // 不再每条 INFO 都带（token/签名不进常规日志）。
                     match download_via_curl_blocking(
                         proxy_url,
                         &direct,
@@ -625,11 +616,15 @@ pub async fn download(
                         message_id,
                         &base,
                         expected_size,
+                        "resolver",
+                        Some(priority),
+                        "miss",
+                        Some(expire_at),
+                        None,
                     ).await {
                         Ok(bytes_written) => {
                             // 解析成功且下载完成：把直链与过期时刻存进缓存，下次同文件直接复用。
                             coordinator.save_link(cache_key, direct.clone(), expire_at, expected_size);
-                            tracing::info!(channel = "resolver", site = %base, priority, cache = "miss", message_id, "下载路径");
                             return Ok(DownloadOutcome::Downloaded(bytes_written));
                         }
                         Err(err) => {
@@ -662,6 +657,11 @@ pub async fn download(
                                                 message_id,
                                                 &base,
                                                 expected_size,
+                                                "resolver",
+                                                Some(priority),
+                                                "queued_poll",
+                                                Some(expire_at),
+                                                None,
                                             ).await {
                                                 Ok(bytes_written) => {
                                                     // 排队就绪后的真实直链可能与首次解析的不同：过期时间从真实直链
@@ -674,19 +674,13 @@ pub async fn download(
                                                         real_expire_at,
                                                         expected_size,
                                                     );
-                                                    tracing::info!(
-                                                        channel = "resolver",
-                                                        site = %base,
-                                                        cache = "queued_poll",
-                                                        message_id,
-                                                        "下载路径"
-                                                    );
                                                     return Ok(DownloadOutcome::Downloaded(bytes_written));
                                                 }
                                                 Err(poll_download_err) => {
+                                                    // 失败日志已由 download_via_curl_blocking 统一输出（带 duration/kind/error），
+                                                    // 这里只做错误分类与降权业务，不再重复打 warn。
                                                     let text = format!("{:#}", poll_download_err);
-                                                    let (kind, action) = error_policy::handle(&text);
-                                                    tracing::warn!(site = %base, kind = %kind, error = %text, "排队直链下载失败");
+                                                    let (_kind, action) = error_policy::handle(&text);
                                                     apply_action(health, &base, action);
                                                     continue;
                                                 }
@@ -704,9 +698,9 @@ pub async fn download(
                             }
                             // 直链下载失败：错误工厂分类（429/5xx/curl18/确定性），
                             // 按 Action 决定降权时长与是否换站；InvalidLink 不降权（换站无用）。
+                            // 失败日志已由 download_via_curl_blocking 统一输出，这里只做分类与降权业务。
                             let text = error_text;
-                            let (kind, action) = error_policy::handle(&text);
-                            tracing::warn!(site = %base, kind = %kind, error = %text, "直链下载失败");
+                            let (_kind, action) = error_policy::handle(&text);
                             apply_action(health, &base, action);
                         }
                     }
@@ -742,6 +736,14 @@ async fn download_via_curl_blocking(
     message_id: i64,
     site: &str,
     expected_size: Option<u64>,
+    // 以下仅用于日志收敛：把外层的 channel/priority/cache/expire_at 传进来，
+    // 与 url_host 一起在一条"开始下载尝试"里发全，避免同一尝试拆成多条流水账。
+    channel: &str,
+    priority: Option<u8>,
+    cache: &str,
+    expire_at: Option<i64>,
+    // 部分缓存路径独有字段，并入"开始下载尝试"避免丢失诊断信息。
+    partial_bytes: Option<u64>,
 ) -> AnyResult<usize> {
     let owned_proxy = proxy_url.to_string();
     let owned_url = direct_url.to_string();
@@ -749,12 +751,20 @@ async fn download_via_curl_blocking(
     let owned_site = site.to_string();
     // url_host 只取直链主机（不带 token/签名），供日志按站统计。
     let url_host = extract_url_host(direct_url);
+    // 开始尝试：合并原"解析通道成功/解析出直链/curl 开始下载"三条流水账为一条语义事件。
+    // 完整 URL（含 token/签名）不进 INFO，降到 DEBUG 仅在需要排查直链本身时开启。
     tracing::info!(
         message_id,
+        channel,
         site = %owned_site,
+        priority,
+        cache,
         url_host = %url_host,
-        "curl 开始下载"
+        expire_at,
+        partial_bytes,
+        "开始下载尝试"
     );
+    tracing::debug!(message_id, url = %direct_url, "开始下载尝试的完整直链（含签名，DEBUG 才输出）");
     // 计时起点紧贴 spawn_blocking：只覆盖 curl 子进程执行，不含解析/间隔/换站等待。
     let started_at = Instant::now();
     let outcome = tokio::task::spawn_blocking(move || {
@@ -766,24 +776,36 @@ async fn download_via_curl_blocking(
     match &outcome {
         Ok(bytes_written) => {
             let speed_mbps = transfer_speed_mbps(*bytes_written, duration_ms);
+            // 下载完成：合并原"curl 下载完成/下载路径"两条为一条，带上通道/站点/缓存/主机/大小/耗时/速度。
             tracing::info!(
                 message_id,
+                channel,
                 site = %owned_site,
+                priority,
+                cache,
                 url_host = %url_host,
                 size_bytes = *bytes_written,
                 duration_ms,
                 speed_mbps,
-                "curl 下载完成"
+                "下载完成"
             );
         }
         Err(err) => {
+            // 下载尝试失败：合并原"curl 下载失败/直链下载失败"两条为一条。
+            // kind 用与外层相同的 error_policy::handle 分类（纯函数，无副作用）；
+            // 外层仍独立调用 handle 拿 action 做降权/换站，业务判断完全不动。
+            let text = format!("{:#}", err);
+            let (kind, _action_for_log_only) = error_policy::handle(&text);
             tracing::warn!(
                 message_id,
+                channel,
                 site = %owned_site,
+                cache,
                 url_host = %url_host,
+                kind = %kind,
                 duration_ms,
-                error = %err,
-                "curl 下载失败"
+                error = %text,
+                "下载尝试失败"
             );
         }
     }
