@@ -322,7 +322,7 @@ pub async fn download(
     // 思路：命中即返回；失败（大文件/网络抖动）不在此处定性，交给后续通道兜底。
     match api::download_file(client, api_base, file_id, save_path).await {
         Ok(size) => {
-            println!("[large-file-source] channel=bot_api");
+            tracing::info!(channel = "bot_api", message_id, "下载路径");
             return Ok(DownloadOutcome::Downloaded(size));
         }
         Err(err) => {
@@ -337,7 +337,7 @@ pub async fn download(
                 // 同一文件重复下载时命中同一条缓存记录。
                 let cache_key = file_id;
                 if let Some(cached) = coordinator.get_cached_link(cache_key) {
-                    println!("[large-file-source] channel=resolver cache=hit site=cached");
+                    tracing::info!(channel = "resolver", cache = "hit", site = "cached", message_id, "下载路径");
                     match curl_download(proxy_url, &cached.url, save_path, resume) {
                         Ok(bytes_written) => {
                             return Ok(DownloadOutcome::Downloaded(bytes_written));
@@ -380,7 +380,7 @@ pub async fn download(
                             let expire_at = extract_expire_at(&direct, None)
                                 .unwrap_or_else(|| now_unix_secs() + DEFAULT_LINK_TTL_SECS);
                             coordinator.save_link(cache_key, direct.clone(), expire_at);
-                            println!("[large-file-source] channel=resolver site={} priority={}", base, priority);
+                            tracing::info!(channel = "resolver", site = %base, priority, cache = "miss", message_id, "下载路径");
                             return Ok(DownloadOutcome::Downloaded(bytes_written));
                         }
                         Err(err) => {
@@ -397,7 +397,7 @@ pub async fn download(
             // 通道 3：公开消息链接。仅当配置了 username 才能拼出可手动下载的链接。
             // 思路：username 缺失时不能编造链接，返回 None 让业务层知道"没有可用兜底"。
             if !public_username.trim().is_empty() {
-                println!("[large-file-source] channel=public_link");
+                tracing::info!(channel = "public_link", message_id, "下载路径");
                 return Ok(DownloadOutcome::NeedsManual {
                     url: Some(manual_link(public_username, message_id)),
                     reason: err.to_string(),

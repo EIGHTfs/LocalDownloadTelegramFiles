@@ -24,8 +24,9 @@ pub async fn send_ephemeral_status(
     let base = base.to_string();
     tokio::spawn(async move {
         tokio::time::sleep(STATUS_REPLY_TTL).await;
-        if let Err(err) = delete_message(&client, &base, chat_id, message_id).await {
-            tracing::warn!(message_id, error = %err, "状态回复自动销毁失败");
+        match delete_message(&client, &base, chat_id, message_id).await {
+            Ok(()) => tracing::info!(message_id, "状态回复已自动销毁"),
+            Err(err) => tracing::warn!(message_id, error = %err, "状态回复自动销毁失败"),
         }
     });
     Ok(())
