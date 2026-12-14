@@ -664,10 +664,14 @@ pub async fn download(
                                                 expected_size,
                                             ).await {
                                                 Ok(bytes_written) => {
+                                                    // 排队就绪后的真实直链可能与首次解析的不同：过期时间从真实直链
+                                                    // 自身的时间戳提取能实际查到就不猜；取不到才回退首次的值。
+                                                    let real_expire_at = extract_expire_at(&real_direct_owned, None)
+                                                        .unwrap_or(expire_at);
                                                     coordinator.save_link(
                                                         cache_key,
                                                         real_direct_owned,
-                                                        expire_at,
+                                                        real_expire_at,
                                                         expected_size,
                                                     );
                                                     tracing::info!(

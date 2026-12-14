@@ -162,6 +162,11 @@ fn parse_pending(value: &Value) -> Option<PendingTask> {
 // 从 JSON 对象解析直链状态：成功缓存与中断快照共用 status，靠 kind 区分。
 // 需求：失败时留下的直链不能被当成成功缓存复用，但旧记录没有 kind 时仍要保持可读。
 // 思路：返回两个可选值，由调用方分别放进 links / partial_links；字段损坏只跳过这一条。
+// size 读取：0 视为无效（当 None）——否则校验会用 expected=0 判所有非空文件"大小不符"并删掉下好的文件。
+fn read_link_size(value: &Value) -> Option<u64> {
+    value.get("size").and_then(Value::as_u64).filter(|size| *size > 0)
+}
+
 fn parse_cached_link(
     value: &Value,
 ) -> (Option<CachedLink>, Option<(String, PartialLinkState)>) {
@@ -193,7 +198,7 @@ fn parse_cached_link(
                     url: url.to_string(),
                     expire_at,
                     partial_bytes,
-                    size: value.get("size").and_then(Value::as_u64),
+                    size: read_link_size(value),
                 },
             )),
         );
@@ -202,7 +207,7 @@ fn parse_cached_link(
         Some(CachedLink {
             url: url.to_string(),
             expire_at,
-            size: value.get("size").and_then(Value::as_u64),
+            size: read_link_size(value),
         }),
         None,
     )
@@ -669,6 +674,21 @@ mod tests {
                     "url": "http://old/partial",
                     "expire_at": future,
                     "partial_bytes": 512
+                },
+                "UID_ZERO_SIZE": {
+                    "status": CACHE_STATUS,
+                    "url": "http://zero/size",
+                    "expire_at": future,
+                    "size": 0
+                },
+                "UID_ZERO_PARTIAL": {
+                    "status": CACHE_STATUS,
+                    "kind": PartialLinkState::marker(),
+                    "key": "UID_ZERO_PARTIAL",
+                    "url": "http://zero/partial",
+                    "expire_at": future,
+                    "partial_bytes": 128,
+                    "size": 0
                 }
             })
             .to_string(),
@@ -677,6 +697,9 @@ mod tests {
         let coordinator = DownloadCoordinator::new(&dir);
         assert_eq!(coordinator.get_cached_link("UID_OLD").expect("旧缓存应可读").size, None);
         assert_eq!(coordinator.get_partial_link("UID_OLD_PARTIAL").expect("旧快照应可读").size, None);
+        // size=0 视为无效：不能让校验用 expected=0 把非空文件判"大小不符"并删掉下好的文件。
+        assert_eq!(coordinator.get_cached_link("UID_ZERO_SIZE").expect("应可读").size, None);
+        assert_eq!(coordinator.get_partial_link("UID_ZERO_PARTIAL").expect("应可读").size, None);
         fs::remove_dir_all(dir).unwrap();
     }
 
