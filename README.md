@@ -148,9 +148,19 @@ bash build.sh test
 
 ## 日志（0.2.0）
 
-结构化日志（tracing）：控制台 + `logs/tg-dl.log` 按天滚动、非阻塞写盘。
+结构化 JSONL 日志（tracing）：控制台 + `logs/tg-dl.jsonl.日期` 按天滚动、非阻塞写盘，
+每行一条 JSON，控制台和文件同一格式，可直接用 `jq` 解析。
+
+```bash
+# 日期后缀按 UTC 当天（与 tracing_appender rolling 一致），例如 2026-12-14
+tail -f logs/tg-dl.jsonl.2026-12-14 | jq -C .
+# 不想记日期可用通配符
+tail -f logs/tg-dl.jsonl.* | jq -C .
+```
+
 每个下载任务带 `message_id` / `unique_id` 的 Span，日志可按任务过滤。
 默认级别 info，用 `RUST_LOG` 调整（如 `RUST_LOG=debug bash build.sh`）。
+日志中的 bot token 已脱敏（替换为 `bot:<redacted>`）。
 
 ## 直链复用（0.2.1）
 

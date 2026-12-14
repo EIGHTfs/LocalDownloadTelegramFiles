@@ -1,7 +1,7 @@
 [package]
 name = "local-download-telegram-files"
 version = "0.3.0"
-edition = "2021"
+edition = "2024"
 
 # 依赖刻意保持最小：用 rustls 纯 Rust TLS 替代 openssl，降低对系统 C 库的依赖。
 # 需求：Telegram 直连不通，程序需支持代理；解析 Bot API 的 JSON 响应；异步长轮询。
@@ -14,5 +14,5 @@ serde = { version = "1", features = ["derive"] }
 dotenvy = "0.15"
 anyhow = "1"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "registry"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json", "registry"] }
 tracing-appender = "0.2"
