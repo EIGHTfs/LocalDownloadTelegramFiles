@@ -84,9 +84,7 @@ impl AppState {
 // 需求：bot 重启后自己恢复未完成下载；状态损坏时扫 .part 告警。
 pub fn recover(state: &AppState) {
     let recoverable = state.coordinator.recoverable_tasks();
-    if recoverable.is_empty() {
-        return;
-    }
+    if !recoverable.is_empty() {
     tracing::info!(count = recoverable.len(), "检测到未完成下载任务，自动恢复");
     for task in recoverable {
         let span = tracing::info_span!("recover_task", unique_id = %task.file_unique_id);
@@ -110,9 +108,21 @@ pub fn recover(state: &AppState) {
             recover_chat_id, // 恢复完成也按原群删消息/发状态回复；旧记录无 chat_id 则为 None
         );
     }
-    // .part 兜底告警：推不出 message_id，无法自动换站，提示人工处理。
+    }
+    // .part 兜底告警：只对"没有任何 pending 状态记录"的半成品告警；
+    // 有状态记录的 .part 是正常续传任务（刚才已恢复），不告警。
+    let tracked: std::collections::HashSet<String> = state
+        .coordinator
+        .pending_save_paths()
+        .into_iter()
+        .map(|p| p.trim_start_matches("./").to_string())
+        .collect();
     for part in dedup::scan_part_files(&state.config.download_dir) {
-        tracing::warn!(?part, "发现无状态记录的半成品，需人工处理");
+        let part_text = part.to_string_lossy().trim_start_matches("./").to_string();
+        let base = part_text.strip_suffix(".part").unwrap_or(&part_text);
+        if !tracked.contains(base) {
+            tracing::warn!(?part, "发现无状态记录的半成品，需人工处理");
+        }
     }
 }
 

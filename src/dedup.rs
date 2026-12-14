@@ -384,6 +384,13 @@ impl DownloadCoordinator {
         }
     }
 
+    // 列出 pending 任务的目标保存路径（不含 .part）：供 .part 兜底扫描区分
+    // "有状态记录的续传任务" 与 "真的孤立半成品"。
+    pub fn pending_save_paths(&self) -> Vec<String> {
+        let pending = self.pending.lock().ok().map(|p| p.clone()).unwrap_or_default();
+        pending.values().map(|task| task.save_path.clone()).collect()
+    }
+
     // 启动时取出所有未完成、且锁无效（进程崩溃残留）的任务，供自动恢复。
     // 需求：重启后 bot 自己续传，不用用户重新转发。
     // 思路：过滤 pending 中锁已失效的项（锁有效说明别的进程还在下，不能抢）。
