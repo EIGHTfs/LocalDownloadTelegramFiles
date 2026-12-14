@@ -521,6 +521,16 @@ pub async fn download(
                         }
                         // 等完再标记：确保同站下一次 pick 能看到本次解析时刻。
                         health.mark_resolved(base);
+                        // 冷却起点日志：打在 mark 之后、HTTP 请求之前，用于精确核对同一站的
+                        // 两次真实发起间隔是否 ≥ interval_ms（"解析出直链"是完成时刻，含解析耗时差，不能直接比）。
+                        tracing::info!(
+                            channel = "resolver",
+                            site = %base,
+                            priority,
+                            message_id,
+                            interval_ms = site.interval_ms,
+                            "发起解析（冷却起点）"
+                        );
                         match resolve_via_site(client, &site, &telegram_link).await {
                             Ok(direct) => {
                                 tracing::info!(channel = "resolver", site = %base, priority, message_id, "解析通道成功");
