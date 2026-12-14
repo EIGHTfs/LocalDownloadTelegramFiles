@@ -55,6 +55,101 @@ const CURL_RETRY_DELAY_MS: u64 = 1000;
 const CURL_CONNECT_TIMEOUT_SECS: u64 = 15;
 const CURL_MAX_TIME_SECS: u64 = 1800;
 
+// 排队轮询上限：总超时 15 分钟、间隔 6 秒；防止站点一直 blocked 时无限等待。
+// 需求：线上 queued 响应可能长时间 blocked（server_busy），必须有上限后换站。
+const QUEUE_POLL_TOTAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const QUEUE_POLL_INTERVAL: Duration = Duration::from_secs(6);
+// 防误判读取文件头的字节数：JSON 排队/错误响应都很短，128 字节足够判定。
+const JSON_SNIFF_BYTES: u64 = 128;
+
+// 把下载响应检测为 JSON 的结果分类：普通二进制、排队响应、其它 JSON（错误/异常）。
+#[derive(Debug, PartialEq, Eq)]
+enum DownloadJsonKind {
+    Binary,
+    Queued { poll_path: String },
+    OtherJson,
+}
+
+// 读取文件头判断是否是 JSON 响应；排队响应额外取出 poll 路径。
+// 需求：org /api/download 现在 HTTP200 返回 queued JSON，绝不能当文件成功。
+// 思路：只看开头非空白字符是否为 { 或 [，再用 serde_json 确认；
+//       排队判定用 queued=true 或 code=queued（大小写不敏感），poll 路径兼容 poll/poll_url/url。
+fn sniff_download_json(part_path: &Path) -> DownloadJsonKind {
+    let mut file = match std::fs::File::open(part_path) {
+        Ok(file) => file,
+        Err(_) => return DownloadJsonKind::Binary,
+    };
+    use std::io::Read;
+    let mut buffer = vec![0u8; JSON_SNIFF_BYTES as usize];
+    let read = file.read(&mut buffer).unwrap_or(0);
+    let text = String::from_utf8_lossy(&buffer[..read]);
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+        return DownloadJsonKind::Binary;
+    }
+    let parsed: Value = match serde_json::from_str(trimmed) {
+        Ok(parsed) => parsed,
+        Err(_) => return DownloadJsonKind::Binary, // 截断/不完整 JSON 不当误判依据
+    };
+    let is_queued = parsed.get("queued").and_then(Value::as_bool) == Some(true)
+        || parsed
+            .get("code")
+            .and_then(Value::as_str)
+            .map(|code| code.eq_ignore_ascii_case("queued"))
+            .unwrap_or(false);
+    if is_queued {
+        let poll_path = ["poll", "poll_url", "pollUrl"]
+            .iter()
+            .find_map(|key| parsed.get(*key).and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_string();
+        return DownloadJsonKind::Queued { poll_path };
+    }
+    DownloadJsonKind::OtherJson
+}
+
+// 相对 poll 路径拼到站点 base；绝对 URL 原样返回。
+fn resolve_poll_url(base: &str, poll_path: &str) -> String {
+    if poll_path.starts_with("http://") || poll_path.starts_with("https://") {
+        return poll_path.to_string();
+    }
+    format!("{}/{}", base.trim_end_matches('/'), poll_path.trim_start_matches('/'))
+}
+
+// 从防误判错误文本里取 poll 路径：错误由 finish_download 生成，格式固定。
+fn poll_path_from_error(error_text: &str) -> Option<String> {
+    let marker = "排队 JSON，poll=";
+    let rest = error_text.split_once(marker)?.1;
+    let path = rest.trim();
+    if path.is_empty() { None } else { Some(path.to_string()) }
+}
+
+// 从 ready 响应取真实直链：兼容常见字段，取不到返回 None（上层记完整响应日志）。
+fn direct_from_ready(body: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    if parsed.get("ready").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    for key in ["url", "link", "download_url", "downloadUrl", "direct_url", "directUrl"] {
+        if let Some(value) = parsed.get(key).and_then(Value::as_str) {
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    // 兼容嵌套 data 对象。
+    if let Some(data) = parsed.get("data") {
+        for key in ["url", "link", "download_url", "downloadUrl"] {
+            if let Some(value) = data.get(key).and_then(Value::as_str) {
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 // 下载结果：业务层据此决定后续动作，不必知道底层通道。
 // Downloaded  → 记去重、按配置删消息
 // NeedsManual → 不删消息（消息要留着供链接下载），提示用户手动处理
@@ -487,9 +582,60 @@ pub async fn download(
                                 expire_at,
                                 partial_bytes,
                             );
+                            // org 排队协议：下载响应是 queued JSON 时，原 URL 只是排队入口。
+                            // 需求：轮询 poll 到 ready 后取真实直链重新下载，并把真实直链写缓存。
+                            // 思路：轮询在解析锁外、不计粗粒度降权；失败按错误工厂分类换站。
+                            let error_text = format!("{:#}", err);
+                            if matches!(site.protocol, ResolverProtocol::JsonSameHost) {
+                                if let Some(poll_path) = poll_path_from_error(&error_text) {
+                                    let poll_url = resolve_poll_url(base, &poll_path);
+                                    match poll_queued_download(client, &poll_url, message_id).await {
+                                        Ok(real_direct) => {
+                                            let real_direct_owned = real_direct.clone();
+                                            match download_via_curl_blocking(
+                                                proxy_url,
+                                                &real_direct,
+                                                save_path,
+                                                message_id,
+                                                &base,
+                                            ).await {
+                                                Ok(bytes_written) => {
+                                                    coordinator.save_link(
+                                                        cache_key,
+                                                        real_direct_owned,
+                                                        expire_at,
+                                                    );
+                                                    tracing::info!(
+                                                        channel = "resolver",
+                                                        site = %base,
+                                                        cache = "queued_poll",
+                                                        message_id,
+                                                        "下载路径"
+                                                    );
+                                                    return Ok(DownloadOutcome::Downloaded(bytes_written));
+                                                }
+                                                Err(poll_download_err) => {
+                                                    let text = format!("{:#}", poll_download_err);
+                                                    let (kind, action) = error_policy::handle(&text);
+                                                    tracing::warn!(site = %base, kind = %kind, error = %text, "排队直链下载失败");
+                                                    apply_action(health, &base, action);
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                        Err(poll_err) => {
+                                            let text = format!("{:#}", poll_err);
+                                            let (kind, action) = error_policy::handle(&text);
+                                            tracing::warn!(site = %base, kind = %kind, error = %text, "排队轮询失败");
+                                            apply_action(health, &base, action);
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
                             // 直链下载失败：错误工厂分类（429/5xx/curl18/确定性），
                             // 按 Action 决定降权时长与是否换站；InvalidLink 不降权（换站无用）。
-                            let text = format!("{:#}", err);
+                            let text = error_text;
                             let (kind, action) = error_policy::handle(&text);
                             tracing::warn!(site = %base, kind = %kind, error = %text, "直链下载失败");
                             apply_action(health, &base, action);
@@ -572,6 +718,55 @@ async fn download_via_curl_blocking(
         }
     }
     outcome
+}
+
+// 轮询排队中的下载任务，直到 ready 拿到真实直链或超时。
+// 需求：org 改为异步排队，blocked/server_busy 属正常排队不能当错误降权；
+//       只有超过总超时才判失败换站，避免无限等待。
+// 思路：按固定间隔 GET poll 地址；ready=true 且能取到直链就返回；
+//       取不到直链时记完整响应日志便于确认字段名；明确 expired/404 时立即失败。
+async fn poll_queued_download(
+    client: &reqwest::Client,
+    poll_url: &str,
+    message_id: i64,
+) -> AnyResult<String> {
+    let started = Instant::now();
+    loop {
+        if started.elapsed() >= QUEUE_POLL_TOTAL_TIMEOUT {
+            return Err(anyhow!("排队下载轮询超时（{} 秒）", QUEUE_POLL_TOTAL_TIMEOUT.as_secs()));
+        }
+        let response = client
+            .get(poll_url)
+            .header("User-Agent", RESOLVER_UA)
+            .send()
+            .await
+            .context("排队状态轮询请求失败")?;
+        let status = response.status();
+        let body = response.text().await.context("读取排队状态响应失败")?;
+        let lower = body.to_ascii_lowercase();
+        if status.as_u16() == 404 || lower.contains("expired") || lower.contains("not found") {
+            return Err(anyhow!("排队任务已失效: {}", body));
+        }
+        if let Some(direct) = direct_from_ready(&body) {
+            tracing::info!(
+                channel = "resolver",
+                message_id,
+                poll_url,
+                "排队完成取到直链 url={}",
+                direct
+            );
+            return Ok(direct);
+        }
+        tracing::info!(
+            channel = "resolver",
+            message_id,
+            poll_url,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "排队中，响应={}",
+            body
+        );
+        tokio::time::sleep(QUEUE_POLL_INTERVAL).await;
+    }
 }
 
 // 从直链提取主机部分：日志只记 host，避免把带签名的完整 URL 写进统计日志。
@@ -677,6 +872,21 @@ fn finish_download(part_path: &Path, save_path: &Path) -> AnyResult<usize> {
         .with_context(|| format!("读取下载文件失败: {:?}", part_path))?;
     if size == 0 {
         return Err(anyhow!("直链下载得到 0 字节"));
+    }
+    // 防误判（所有协议通用）：响应是 JSON 时绝不提交为下载文件。
+    // 需求：org HTTP200 返回 queued JSON 曾被当成 .zip 成功并提交，导致误删消息。
+    // 思路：排队响应删除伪 .part 并带 poll 路径返回，由上层轮询真实直链；
+    //       其它 JSON（错误/异常）同样删除伪 .part 判失败，错误工厂按 Unknown 换站。
+    match sniff_download_json(part_path) {
+        DownloadJsonKind::Queued { poll_path } => {
+            let _ = std::fs::remove_file(part_path);
+            return Err(anyhow!("下载响应为排队 JSON，poll={}", poll_path));
+        }
+        DownloadJsonKind::OtherJson => {
+            let _ = std::fs::remove_file(part_path);
+            return Err(anyhow!("下载响应为 JSON 而非文件，防误判拒绝提交"));
+        }
+        DownloadJsonKind::Binary => {}
     }
     std::fs::rename(part_path, save_path)
         .with_context(|| format!("提交下载文件失败: {:?} -> {:?}", part_path, save_path))?;
@@ -959,6 +1169,114 @@ mod tests {
     fn transfer_speed_mbps_handles_zero_duration() {
         assert_eq!(super::transfer_speed_mbps(1024 * 1024, 1000), 1.0);
         assert_eq!(super::transfer_speed_mbps(999, 0), 0.0);
+    }
+
+    // 排队 JSON 检测：queued=true / code=queued 都识别，poll 路径能取出。
+    #[test]
+    fn sniff_download_json_detects_queued_response() {
+        let root = std::env::temp_dir().join(format!("ldtf-json-{}-{}", std::process::id(), 1));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("response.part");
+        std::fs::write(
+            &path,
+            br#"{"queued":true,"position":10,"poll":"/api/download-status?url=x","code":"queued"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            super::sniff_download_json(&path),
+            super::DownloadJsonKind::Queued {
+                poll_path: "/api/download-status?url=x".to_string()
+            }
+        );
+        std::fs::write(&path, br#"{"error":"server_busy"}"#).unwrap();
+        assert_eq!(super::sniff_download_json(&path), super::DownloadJsonKind::OtherJson);
+        std::fs::write(&path, b"PK\x03\x04binary-zip-content").unwrap();
+        assert_eq!(super::sniff_download_json(&path), super::DownloadJsonKind::Binary);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // poll 相对路径拼 base；绝对 URL 原样保留。
+    #[test]
+    fn resolve_poll_url_joins_relative_and_keeps_absolute() {
+        assert_eq!(
+            super::resolve_poll_url("https://dl.example", "/api/download-status?url=x"),
+            "https://dl.example/api/download-status?url=x"
+        );
+        assert_eq!(
+            super::resolve_poll_url("https://dl.example", "api/status"),
+            "https://dl.example/api/status"
+        );
+        assert_eq!(
+            super::resolve_poll_url("https://dl.example", "https://cdn.example/real"),
+            "https://cdn.example/real"
+        );
+    }
+
+    // ready 直链提取：兼容多种字段名与嵌套 data；未 ready 返回 None。
+    #[test]
+    fn direct_from_ready_extracts_supported_fields() {
+        assert_eq!(
+            super::direct_from_ready(r#"{"ready":true,"url":"https://cdn.example/a"}"#),
+            Some("https://cdn.example/a".to_string())
+        );
+        assert_eq!(
+            super::direct_from_ready(r#"{"ready":true,"data":{"download_url":"https://cdn.example/b"}}"#),
+            Some("https://cdn.example/b".to_string())
+        );
+        assert_eq!(
+            super::resolve_poll_url("https://dl.example", "https://cdn.example/c"),
+            "https://cdn.example/c"
+        );
+        assert_eq!(
+            super::direct_from_ready(r#"{"ready":false,"state":"blocked"}"#),
+            None
+        );
+        assert_eq!(
+            super::direct_from_ready(r#"{"ready":true}"#),
+            None,
+            "ready 但无直链字段时记完整响应日志，不能编造 URL"
+        );
+    }
+
+    // 从错误文本取 poll 路径（与 finish_download 的错误格式配套）。
+    #[test]
+    fn poll_path_from_error_extracts_marker() {
+        assert_eq!(
+            super::poll_path_from_error("下载响应为排队 JSON，poll=/api/download-status?url=x"),
+            Some("/api/download-status?url=x".to_string())
+        );
+        assert_eq!(super::poll_path_from_error("curl 下载失败: xxx"), None);
+    }
+
+    // 防误判端到端：JSON 伪文件绝不提交为最终文件，.part 被清理并带 poll 信息。
+    #[test]
+    fn finish_download_rejects_json_and_keeps_binary() {
+        let root = std::env::temp_dir().join(format!("ldtf-finish-{}-{}", std::process::id(), 1));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let save_path = root.join("movie.zip");
+        let part_path = super::part_path_for(&save_path);
+
+        std::fs::write(
+            &part_path,
+            br#"{"queued":true,"poll":"/api/status?id=1","code":"queued"}"#,
+        )
+        .unwrap();
+        let error = super::finish_download(&part_path, &save_path).unwrap_err();
+        assert!(
+            error.to_string().contains("poll=/api/status?id=1"),
+            "排队错误应带 poll 路径"
+        );
+        assert!(!save_path.exists(), "JSON 响应绝不能提交为下载文件");
+        assert!(!part_path.exists(), "伪 JSON .part 应清理，避免被当作续传断点");
+
+        // 正常二进制仍按原逻辑提交。
+        let binary = b"PK\x03\x04real-zip-content";
+        std::fs::write(&part_path, binary).unwrap();
+        assert_eq!(super::finish_download(&part_path, &save_path).unwrap(), binary.len());
+        assert_eq!(std::fs::read(&save_path).unwrap(), binary);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     // 传输错误分类：只有 curl18/56 能从断点续传，22(含 5xx) 必须立即换站。
