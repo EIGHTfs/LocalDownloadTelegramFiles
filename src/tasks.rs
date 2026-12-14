@@ -58,11 +58,11 @@ pub fn spawn_task(
                 };
                 if config.delete_after && delete_allowed && coordinator.is_done(&task.file_unique_id) {
                     match api::delete_message(&client, &config.base, chat_id, task.message_id).await {
-                        Ok(()) => tracing::info!("消息已删除"),
+                        Ok(()) => tracing::debug!("消息已删除"),
                         Err(err) => tracing::warn!(error = %err, "删除消息失败"),
                     }
                 } else {
-                    tracing::info!("保留消息（下载失败、策略不允许删除或配置为不删除）");
+                    tracing::debug!("保留消息（下载失败、策略不允许删除或配置为不删除）");
                 }
             }
         }

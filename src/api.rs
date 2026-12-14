@@ -23,7 +23,7 @@ fn spawn_ephemeral_delete(
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
         match delete_message(&client, &base, chat_id, message_id).await {
-            Ok(()) => tracing::info!(message_id, "状态回复已自动销毁"),
+            Ok(()) => tracing::debug!(message_id, "状态回复已自动销毁"),
             Err(err) => tracing::warn!(message_id, error = %err, "状态回复自动销毁失败"),
         }
         // 不论成功失败都移除：消息已被用户手删时无需在重启后继续尝试。

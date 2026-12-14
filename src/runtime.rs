@@ -88,11 +88,11 @@ pub fn recover(state: &AppState) {
         let _guard = span.enter();
         let (acquired, _) = state.coordinator.try_acquire(&task);
         if !acquired {
-            tracing::info!("恢复跳过（锁仍有效或已完成）");
+            tracing::debug!("恢复跳过（锁仍有效或已完成）");
             continue;
         }
         let save_path = PathBuf::from(&task.save_path);
-        tracing::info!(?save_path, "恢复下载任务");
+        tracing::debug!(?save_path, "恢复下载任务");
         tasks::spawn_task(
             state.client.clone(),
             state.config.clone(),
@@ -211,7 +211,7 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
     // 按群开关：默认关闭——未 /switch on 的白名单群不下载、不删消息，只回 ephemeral 提示。
     // 需求：关闭期间的消息不补处理（不回溯），直接跳过。
     if !state.switches.is_on(chat_id) {
-        tracing::info!(chat_id, "自动下载已关闭，跳过文件消息");
+        tracing::debug!(chat_id, "自动下载已关闭，跳过文件消息");
         spawn_status_reply(state, chat_id, message_id, "自动下载已关闭，已跳过".to_string(), StatusReplyKind::SwitchCommand);
         return false;
     }
@@ -240,7 +240,7 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
     };
     let (acquired, resume) = state.coordinator.try_acquire(&task);
     if !acquired {
-        tracing::info!("跳过（已完成或正在下载中）");
+        tracing::debug!("跳过（已完成或正在下载中）");
         // 重复转发也给用户明确反馈：文件已下载/正在下载，无需重复处理。
         spawn_status_reply(state, chat_id, message_id, format!("⏭️ 文件已下载/处理中，跳过重复: {}", meta.name), StatusReplyKind::SkippedDuplicate);
         // 跳过重复消息时是否删原消息：delete_after 总开关 + 策略 skipped_duplicate 决定。
@@ -253,7 +253,7 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
             let base = state.config.base.clone();
             tokio::spawn(async move {
                 match api::delete_message(&client, &base, chat_id, message_id).await {
-                    Ok(()) => tracing::info!(message_id, "已删除重复消息的原消息"),
+                    Ok(()) => tracing::debug!(message_id, "已删除重复消息的原消息"),
                     Err(err) => tracing::warn!(message_id, error = %err, "删除重复消息的原消息失败"),
                 }
             });
@@ -261,7 +261,7 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
         return false;
     }
     if resume {
-        tracing::info!("检测到中断残留，续传");
+        tracing::debug!("检测到中断残留，续传");
     }
     // 新任务：先回执"已添加下载"，完成后 tasks.rs 会再回执"已完成/失败"。
     spawn_status_reply(state, chat_id, message_id, format!("📥 已添加下载: {}", meta.name), StatusReplyKind::Added);

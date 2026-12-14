@@ -475,7 +475,7 @@ pub async fn download(
     // 思路：命中即返回；失败（大文件/网络抖动）不在此处定性，交给后续通道兜底。
     match api::download_file(client, api_base, file_id, save_path).await {
         Ok(size) => {
-            tracing::info!(channel = "bot_api", message_id, "下载路径");
+            tracing::info!(channel = "bot_api", "下载路径");
             return Ok(DownloadOutcome::Downloaded(size));
         }
         Err(err) => {
@@ -564,7 +564,6 @@ pub async fn download(
                             channel = "resolver",
                             site = %base,
                             priority,
-                            message_id,
                             interval_ms = site.interval_ms,
                             "发起解析（冷却起点）"
                         );
@@ -595,7 +594,6 @@ pub async fn download(
                         tracing::warn!(
                             channel = "resolver",
                             site = %base,
-                            message_id,
                             part_size,
                             expected_size = ?expected_size,
                             last_expected_size = ?last_expected_size,
@@ -709,7 +707,7 @@ pub async fn download(
             // 通道 3：公开消息链接。仅当配置了 username 才能拼出可手动下载的链接。
             // 思路：username 缺失时不能编造链接，返回 None 让业务层知道"没有可用兜底"。
             if !public_username.trim().is_empty() {
-                tracing::info!(channel = "public_link", message_id, "下载路径");
+                tracing::info!(channel = "public_link", "下载路径");
                 return Ok(DownloadOutcome::NeedsManual {
                     url: Some(manual_link(public_username, message_id)),
                     reason: err.to_string(),
@@ -733,7 +731,7 @@ async fn download_via_curl_blocking(
     proxy_url: &str,
     direct_url: &str,
     save_path: &Path,
-    message_id: i64,
+    _message_id: i64,
     site: &str,
     expected_size: Option<u64>,
     // 以下仅用于日志收敛：把外层的 channel/priority/cache/expire_at 传进来，
@@ -754,7 +752,6 @@ async fn download_via_curl_blocking(
     // 开始尝试：合并原"解析通道成功/解析出直链/curl 开始下载"三条流水账为一条语义事件。
     // 完整 URL（含 token/签名）不进 INFO，降到 DEBUG 仅在需要排查直链本身时开启。
     tracing::info!(
-        message_id,
         channel,
         site = %owned_site,
         priority,
@@ -764,7 +761,7 @@ async fn download_via_curl_blocking(
         partial_bytes,
         "开始下载尝试"
     );
-    tracing::debug!(message_id, url = %direct_url, "开始下载尝试的完整直链（含签名，DEBUG 才输出）");
+    tracing::debug!(url = %direct_url, "开始下载尝试的完整直链（含签名，DEBUG 才输出）");
     // 计时起点紧贴 spawn_blocking：只覆盖 curl 子进程执行，不含解析/间隔/换站等待。
     let started_at = Instant::now();
     let outcome = tokio::task::spawn_blocking(move || {
@@ -778,7 +775,6 @@ async fn download_via_curl_blocking(
             let speed_mbps = transfer_speed_mbps(*bytes_written, duration_ms);
             // 下载完成：合并原"curl 下载完成/下载路径"两条为一条，带上通道/站点/缓存/主机/大小/耗时/速度。
             tracing::info!(
-                message_id,
                 channel,
                 site = %owned_site,
                 priority,
@@ -797,7 +793,6 @@ async fn download_via_curl_blocking(
             let text = format!("{:#}", err);
             let (kind, _action_for_log_only) = error_policy::handle(&text);
             tracing::warn!(
-                message_id,
                 channel,
                 site = %owned_site,
                 cache,
@@ -821,7 +816,7 @@ async fn download_via_curl_blocking(
 async fn poll_queued_download(
     client: &reqwest::Client,
     poll_url: &str,
-    message_id: i64,
+    _message_id: i64,
 ) -> AnyResult<()> {
     let started = Instant::now();
     loop {
@@ -847,7 +842,6 @@ async fn poll_queued_download(
         if is_ready {
             tracing::info!(
                 channel = "resolver",
-                message_id,
                 poll_url,
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "排队就绪，重新请求原下载链接"
@@ -856,7 +850,6 @@ async fn poll_queued_download(
         }
         tracing::info!(
             channel = "resolver",
-            message_id,
             poll_url,
             elapsed_ms = started.elapsed().as_millis() as u64,
             "排队中，响应={}",
