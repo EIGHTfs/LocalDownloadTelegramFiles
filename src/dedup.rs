@@ -41,6 +41,21 @@ pub struct CachedLink {
     pub expire_at: i64,
 }
 
+// 传输中断时留下的直链快照：与成功缓存分开保存，避免失败链接顶掉可用的成功链接。
+// 思路：额外记 .part 当时的字节数，供下次续传时核对/记日志；状态字段与成功缓存同格兼容，
+//       读取时按 kind 区分，旧记录没有 kind 仍按成功缓存处理。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PartialLinkState {
+    pub kind: String,
+    pub url: String,
+    pub expire_at: i64,
+    pub partial_bytes: u64,
+}
+
+impl PartialLinkState {
+    pub fn marker() -> &'static str { "partial" }
+}
+
 // 当前 Unix 秒。缓存过期判断统一走这里，便于测试时对照（生产用真实时间）。
 fn now_unix_secs() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -60,22 +75,28 @@ const CACHE_STATUS: &str = "direct_link";
 // 思路：逐项判断值的类型：字符串按 tag 处理，对象按 PendingTask 解析。
 pub fn load_state(
     download_dir: &Path,
-) -> (HashSet<String>, HashMap<String, PendingTask>, HashMap<String, CachedLink>) {
+) -> (
+    HashSet<String>,
+    HashMap<String, PendingTask>,
+    HashMap<String, CachedLink>,
+    HashMap<String, PartialLinkState>,
+) {
     let path = state_file(download_dir);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(_) => return (HashSet::new(), HashMap::new(), HashMap::new()),
+        Err(_) => return (HashSet::new(), HashMap::new(), HashMap::new(), HashMap::new()),
     };
     let value: Value = match serde_json::from_str(&text) {
         Ok(value) => value,
         Err(err) => {
             eprintln!("下载状态文件解析失败（将重建）: {}", err);
-            return (HashSet::new(), HashMap::new(), HashMap::new());
+            return (HashSet::new(), HashMap::new(), HashMap::new(), HashMap::new());
         }
     };
     let mut done = HashSet::new();
     let mut pending = HashMap::new();
     let mut links = HashMap::new();
+    let mut partial_links = HashMap::new();
     match value {
         Value::Array(list) => {
             for item in list {
@@ -94,9 +115,15 @@ pub fn load_state(
                     }
                     Value::Object(ref obj) if obj.get("status").and_then(Value::as_str) == Some(CACHE_STATUS) => {
                         // 直链缓存项：过期项直接忽略，有效项加载进内存并按 uid 索引。
-                        if let Some(link) = parse_cached_link(&val) {
+                        let (successful_link, partial_link) = parse_cached_link(&val);
+                        if let Some(link) = successful_link {
                             if link.expire_at > now_unix_secs() {
-                                links.insert(key, link);
+                                links.insert(key.clone(), link);
+                            }
+                        }
+                        if let Some((link_key, state)) = partial_link {
+                            if state.expire_at > now_unix_secs() {
+                                partial_links.insert(link_key, state);
                             }
                         }
                     }
@@ -111,7 +138,7 @@ pub fn load_state(
         }
         _ => {}
     }
-    (done, pending, links)
+    (done, pending, links, partial_links)
 }
 
 // 从 JSON 对象解析 PendingTask；字段不全返回 None（不编造默认值）。
@@ -126,14 +153,48 @@ fn parse_pending(value: &Value) -> Option<PendingTask> {
     })
 }
 
-// 从 JSON 对象解析 CachedLink：status 必须是 direct_link，url/expire_at 字段必须齐全。
-// 需求：不因单条缓存损坏影响其它状态；字段缺失/类型错误时返回 None，调用方跳过即可。
-fn parse_cached_link(value: &Value) -> Option<CachedLink> {
-    if value.get("status")?.as_str()? != CACHE_STATUS { return None; }
-    Some(CachedLink {
-        url: value.get("url")?.as_str()?.to_string(),
-        expire_at: value.get("expire_at")?.as_i64()?,
-    })
+// 从 JSON 对象解析直链状态：成功缓存与中断快照共用 status，靠 kind 区分。
+// 需求：失败时留下的直链不能被当成成功缓存复用，但旧记录没有 kind 时仍要保持可读。
+// 思路：返回两个可选值，由调用方分别放进 links / partial_links；字段损坏只跳过这一条。
+fn parse_cached_link(
+    value: &Value,
+) -> (Option<CachedLink>, Option<(String, PartialLinkState)>) {
+    if value.get("status").and_then(Value::as_str) != Some(CACHE_STATUS) {
+        return (None, None);
+    }
+    let Some(url) = value.get("url").and_then(Value::as_str) else {
+        return (None, None);
+    };
+    let Some(expire_at) = value.get("expire_at").and_then(Value::as_i64) else {
+        return (None, None);
+    };
+    if value.get("kind").and_then(Value::as_str) == Some(PartialLinkState::marker()) {
+        let partial_bytes = value
+            .get("partial_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
+        let key = value
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap_or(url)
+            .to_string();
+        return (
+            None,
+            Some((
+                key,
+                PartialLinkState {
+                    kind: PartialLinkState::marker().to_string(),
+                    url: url.to_string(),
+                    expire_at,
+                    partial_bytes,
+                },
+            )),
+        );
+    }
+    (
+        Some(CachedLink { url: url.to_string(), expire_at }),
+        None,
+    )
 }
 
 // 写状态：done 为字符串，pending 为对象；临时文件 + rename 原子落盘。
@@ -142,6 +203,7 @@ fn save_state(
     done: &HashSet<String>,
     pending: &HashMap<String, PendingTask>,
     links: &HashMap<String, CachedLink>,
+    partial_links: &HashMap<String, PartialLinkState>,
 ) -> Result<()> {
     let path = state_file(download_dir);
     let mut object = serde_json::Map::new();
@@ -168,6 +230,21 @@ fn save_state(
             "expire_at": link.expire_at,
         }));
     }
+    // 中断快照与成功缓存同格兼容：写 kind=partial 与 .part 大小，过期项落盘时清理。
+    // 思路：同一 key 下成功缓存优先；只有没有成功缓存时才写快照，避免失败链接顶掉好链接。
+    for (key, partial) in partial_links {
+        if partial.expire_at <= now || links.contains_key(key) {
+            continue;
+        }
+        object.insert(key.clone(), json!({
+            "status": CACHE_STATUS,
+            "kind": partial.kind,
+            "key": key,
+            "url": partial.url,
+            "expire_at": partial.expire_at,
+            "partial_bytes": partial.partial_bytes,
+        }));
+    }
     let text = serde_json::to_string_pretty(&Value::Object(object)).context("序列化下载状态失败")?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, text).with_context(|| format!("写状态临时文件失败: {:?}", tmp))?;
@@ -180,16 +257,18 @@ pub struct DownloadCoordinator {
     done: Mutex<HashSet<String>>,
     pending: Mutex<HashMap<String, PendingTask>>,
     links: Mutex<HashMap<String, CachedLink>>,
+    partial_links: Mutex<HashMap<String, PartialLinkState>>,
     download_dir: PathBuf,
 }
 
 impl DownloadCoordinator {
     pub fn new(download_dir: &PathBuf) -> Self {
-        let (done, pending, links) = load_state(download_dir);
+        let (done, pending, links, partial_links) = load_state(download_dir);
         Self {
             done: Mutex::new(done),
             pending: Mutex::new(pending),
             links: Mutex::new(links),
+            partial_links: Mutex::new(partial_links),
             download_dir: download_dir.clone(),
         }
     }
@@ -228,8 +307,52 @@ impl DownloadCoordinator {
                 unique_id.to_string(),
                 CachedLink { url, expire_at },
             );
+            let mut partial_links = self.partial_links.lock().unwrap_or_else(|e| e.into_inner());
+            partial_links.remove(unique_id);
         }
         self.flush();
+    }
+
+    // 传输中断时保存直链快照：下次同一文件可以直接复用这条直链从 .part 续传。
+    // 需求：断点往往出现在直链解析完成之后；只等下载成功再存会让重启/重转丢掉可用直链。
+    // 思路：写独立的 partial_links 表，成功缓存存在时不覆盖；flush 时再按优先级落盘。
+    pub fn save_partial_link(
+        &self,
+        unique_id: &str,
+        url: String,
+        expire_at: i64,
+        partial_bytes: u64,
+    ) {
+        {
+            let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+            if links.contains_key(unique_id) {
+                return;
+            }
+            let mut partial_links = self.partial_links.lock().unwrap_or_else(|e| e.into_inner());
+            partial_links.insert(
+                unique_id.to_string(),
+                PartialLinkState {
+                    kind: PartialLinkState::marker().to_string(),
+                    url,
+                    expire_at,
+                    partial_bytes,
+                },
+            );
+        }
+        self.flush();
+    }
+
+    // 取中断直链快照：过期项惰性清除，避免重启后拿失效 URL 去续传。
+    pub fn get_partial_link(&self, unique_id: &str) -> Option<PartialLinkState> {
+        let mut partial_links = self.partial_links.lock().ok()?;
+        match partial_links.get(unique_id) {
+            Some(state) if state.expire_at > now_unix_secs() => Some(state.clone()),
+            Some(_) => {
+                partial_links.remove(unique_id);
+                None
+            }
+            None => None,
+        }
     }
 
     // 启动时取出所有未完成、且锁无效（进程崩溃残留）的任务，供自动恢复。
@@ -307,7 +430,8 @@ impl DownloadCoordinator {
         let done = self.done.lock().ok().map(|g| g.clone()).unwrap_or_default();
         let pending = self.pending.lock().ok().map(|g| g.clone()).unwrap_or_default();
         let links = self.links.lock().ok().map(|g| g.clone()).unwrap_or_default();
-        if let Err(err) = save_state(&self.download_dir, &done, &pending, &links) {
+        let partial_links = self.partial_links.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(err) = save_state(&self.download_dir, &done, &pending, &links, &partial_links) {
             eprintln!("保存下载状态失败: {}", err);
         }
     }
@@ -392,7 +516,7 @@ mod tests {
     fn load_state_reads_done_and_pending() {
         let dir = fresh_test_dir("state");
         fs::write(state_file(&dir), r#"{"UID_DONE":"done","UID_PEND":{"status":"downloading","file_id":"F","file_unique_id":"UID_PEND","message_id":9,"name":"n.zip","save_path":"p"}}"#).unwrap();
-        let (done, pending, links) = load_state(&dir);
+        let (done, pending, links, _partial_links) = load_state(&dir);
         assert!(done.contains("UID_DONE"));
         let task = pending.get("UID_PEND").expect("pending 应加载");
         assert_eq!(task.message_id, 9);
@@ -406,7 +530,7 @@ mod tests {
     fn load_state_reads_legacy_array_as_done() {
         let dir = fresh_test_dir("legacy");
         fs::write(state_file(&dir), r#"["X","Y"]"#).unwrap();
-        let (done, pending, links) = load_state(&dir);
+        let (done, pending, links, _partial_links) = load_state(&dir);
         assert!(done.contains("X") && done.contains("Y"));
         assert!(pending.is_empty());
         assert!(links.is_empty());
@@ -427,7 +551,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let (done, pending, links) = load_state(&dir);
+        let (done, pending, links, _partial_links) = load_state(&dir);
         assert!(done.is_empty() && pending.is_empty());
         assert_eq!(links.get("UID_LIVE").expect("未过期缓存应加载").url, "http://live");
         assert!(!links.contains_key("UID_OLD"), "过期缓存加载时应忽略");
@@ -455,6 +579,49 @@ mod tests {
         assert!(coordinator.get_cached_link("UID_EXPIRED").is_none());
         let text = fs::read_to_string(state_file(&dir)).unwrap();
         assert!(!text.contains("UID_EXPIRED"), "过期缓存不应持久化");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // 中断直链快照：失败后落盘、重启可读，且成功缓存不会被失败快照顶掉。
+    #[test]
+    fn save_partial_link_persists_without_overwriting_success() {
+        let dir = fresh_test_dir("partial_link");
+        let coordinator = DownloadCoordinator::new(&dir);
+        let future = now_unix_secs() + 3600;
+        coordinator.save_link("UID_OK", "http://success/file".to_string(), future);
+        coordinator.save_partial_link(
+            "UID_FAIL",
+            "http://interrupted/file".to_string(),
+            future,
+            165_000_000,
+        );
+        // 成功 key 已存在时，失败快照不得覆盖成功缓存。
+        coordinator.save_partial_link(
+            "UID_OK",
+            "http://stale/file".to_string(),
+            future,
+            1024,
+        );
+        assert_eq!(
+            coordinator.get_cached_link("UID_OK").expect("成功缓存应保留").url,
+            "http://success/file"
+        );
+        let partial = coordinator
+            .get_partial_link("UID_FAIL")
+            .expect("中断直链应可读");
+        assert_eq!(partial.url, "http://interrupted/file");
+        assert_eq!(partial.partial_bytes, 165_000_000);
+
+        let reloaded = DownloadCoordinator::new(&dir);
+        assert_eq!(
+            reloaded.get_cached_link("UID_OK").expect("重启后成功缓存仍在").url,
+            "http://success/file"
+        );
+        assert_eq!(
+            reloaded.get_partial_link("UID_FAIL").expect("重启后中断直链仍在").url,
+            "http://interrupted/file"
+        );
+        assert!(reloaded.get_partial_link("UID_OK").is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 

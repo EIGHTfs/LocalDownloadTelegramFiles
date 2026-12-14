@@ -1,6 +1,6 @@
 [package]
 name = "local-download-telegram-files"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 
 # 依赖刻意保持最小：用 rustls 纯 Rust TLS 替代 openssl，降低对系统 C 库的依赖。

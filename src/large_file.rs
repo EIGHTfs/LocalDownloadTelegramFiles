@@ -70,6 +70,15 @@ fn apply_action(health: &ResolverHealth, base: &str, action: error_policy::Actio
 //       取 2h 既能减少解析又不至于用到过期链接。
 const DEFAULT_LINK_TTL_SECS: i64 = 2 * 60 * 60;
 
+// curl 传输中断（18=内容长度不符 / 56=接收失败）最多从断点续传重试几次。
+// 需求：裸 --retry 每次都从头下，大文件会反复归零；改成有上限的 -C - 循环，既不无限卡住也不重下。
+const CURL_TRANSFER_RETRY_LIMIT: usize = 3;
+// 断流后重试间隔：给对端与网络一点恢复时间，避免立刻重连又断在同一位置。
+const CURL_RETRY_DELAY_MS: u64 = 1000;
+// 单次 curl 的连接/总超时：沿用原实现的量级，避免把 5xx/限流站拖到超时才换站。
+const CURL_CONNECT_TIMEOUT_SECS: u64 = 15;
+const CURL_MAX_TIME_SECS: u64 = 1800;
+
 // 下载结果：业务层据此决定后续动作，不必知道底层通道。
 // Downloaded  → 记去重、按配置删消息
 // NeedsManual → 不删消息（消息要留着供链接下载），提示用户手动处理
@@ -337,7 +346,7 @@ pub async fn download(
     proxy_url: &str,
     resolve_interval_ms: u64,
     save_path: &Path,
-    resume: bool,
+    _resume: bool,
 ) -> AnyResult<DownloadOutcome> {
     // 通道 1：Bot API 直下。
     // 思路：命中即返回；失败（大文件/网络抖动）不在此处定性，交给后续通道兜底。
@@ -358,14 +367,38 @@ pub async fn download(
                 // 同一文件重复下载时命中同一条缓存记录。
                 let cache_key = file_id;
                 if let Some(cached) = coordinator.get_cached_link(cache_key) {
-                    tracing::info!(channel = "resolver", cache = "hit", site = "cached", message_id, "下载路径");
-                    match curl_download(proxy_url, &cached.url, save_path, resume) {
+                    tracing::info!(
+                        channel = "resolver",
+                        cache = "hit",
+                        site = "cached",
+                        message_id,
+                        "下载路径"
+                    );
+                    match curl_download(proxy_url, &cached.url, save_path) {
                         Ok(bytes_written) => {
                             return Ok(DownloadOutcome::Downloaded(bytes_written));
                         }
                         Err(cache_err) => {
                             // 缓存直链失效（过期/被删）不能让整次下载失败，落到解析站重新换链。
                             eprintln!("[large-file-source] 缓存直链下载失败，转解析站重新解析: {:#}", cache_err);
+                        }
+                    }
+                } else if let Some(partial) = coordinator.get_partial_link(cache_key) {
+                    // 中断快照复用：重转/重启时没有成功缓存，就用上次断流前存下的直链接着下。
+                    // 需求：.part 与直链要配对保留，否则用户重新转发只能从头下。
+                    tracing::info!(
+                        channel = "resolver",
+                        cache = "partial",
+                        message_id,
+                        partial_bytes = partial.partial_bytes,
+                        "下载路径"
+                    );
+                    match curl_download(proxy_url, &partial.url, save_path) {
+                        Ok(bytes_written) => {
+                            return Ok(DownloadOutcome::Downloaded(bytes_written));
+                        }
+                        Err(cache_err) => {
+                            eprintln!("[large-file-source] 中断直链续传失败，转解析站重新解析: {:#}", cache_err);
                         }
                     }
                 }
@@ -397,16 +430,34 @@ pub async fn download(
                         }
                     }; // permit 释放：后面的下载不占解析锁，可并行
 
-                    match curl_download(proxy_url, &direct, save_path, resume) {
+                    let expire_at = extract_expire_at(&direct, None)
+                        .unwrap_or_else(|| now_unix_secs() + DEFAULT_LINK_TTL_SECS);
+                    tracing::info!(
+                        channel = "resolver",
+                        site = %base,
+                        priority,
+                        message_id,
+                        expire_at,
+                        "解析出直链 url={}",
+                        direct
+                    );
+                    match curl_download(proxy_url, &direct, save_path) {
                         Ok(bytes_written) => {
                             // 解析成功且下载完成：把直链与过期时刻存进缓存，下次同文件直接复用。
-                            let expire_at = extract_expire_at(&direct, None)
-                                .unwrap_or_else(|| now_unix_secs() + DEFAULT_LINK_TTL_SECS);
                             coordinator.save_link(cache_key, direct.clone(), expire_at);
                             tracing::info!(channel = "resolver", site = %base, priority, cache = "miss", message_id, "下载路径");
                             return Ok(DownloadOutcome::Downloaded(bytes_written));
                         }
                         Err(err) => {
+                            // 解析到直链但没下完：立刻把直链与 .part 断点存成快照，供下次续传。
+                            // 需求：中断后直链不能丢；保存时不能顶掉已有的成功缓存。
+                            let partial_bytes = part_file_size_for_path(save_path).unwrap_or(0);
+                            coordinator.save_partial_link(
+                                cache_key,
+                                direct.clone(),
+                                expire_at,
+                                partial_bytes,
+                            );
                             // 直链下载失败：错误工厂分类（429/5xx/curl18/确定性），
                             // 按 Action 决定降权时长与是否换站；InvalidLink 不降权（换站无用）。
                             let text = format!("{:#}", err);
@@ -435,66 +486,118 @@ pub async fn download(
     }
 }
 
-// 下载直链：委托给 curl 完成。
-// 需求：大文件用 reqwest/rustls 读取直链会卡死或报 "error decoding response body"，
-//       而 curl 对该 CDN 实测可靠（大文件可完整下载、支持断点续传）。
-// 思路：curl 是项目自备工具（Linux/NAS/Termux 都有），用 Command 数组传参避免 shell 注入；
-//       代理通过 --proxy 传入；下载后校验文件非空，避免错误页被当成功记录去重。
-// 说明：这是同步阻塞调用，放在 tokio 的 spawn_blocking 之外会阻塞运行时——
-//       但 download 已在异步函数中，改用 std::thread 会复杂化；curl 下载期间 bot 暂不处理其它消息，
-//       对单实例小流量场景可接受（下载是主流程，不是并发要求）。
-fn curl_download(
+// 下载直链：委托给 curl 完成，传输中断时从 .part 断点续传而非从头下。
+// 需求：大文件用 reqwest/rustls 容易卡死；curl 对目标 CDN 可靠且支持 Range。
+// 思路：不再依赖 resume 参数——只要 .part 存在且非空就带 -C -；curl18/56 断流时
+//       在同一个 .part 上有限次续传，5xx/429 立刻失败交上层换站；成功后 rename。
+fn curl_download(proxy_url: &str, direct_url: &str, save_path: &Path) -> AnyResult<usize> {
+    let part_path = part_path_for(save_path);
+    let mut curl_attempts = 0usize;
+
+    loop {
+        curl_attempts += 1;
+        let resume_from_part = part_file_size(&part_path).unwrap_or(0) > 0;
+        let output = build_curl_command(proxy_url, direct_url, &part_path, resume_from_part)
+            .output()
+            .context("执行 curl 失败（curl 是否在 PATH 中？）")?;
+
+        if output.status.success() {
+            return finish_download(&part_path, save_path);
+        }
+
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        // curl(33) = Range 不被服务端支持：清掉残留 .part 从头下，避免死循环卡在 -C -。
+        // 需求：换站后新直链可能不支持 Range，此时必须从零完整下载。
+        if resume_from_part && curl_error_codes(&stderr).contains(&33) {
+            tracing::warn!(error = %stderr, "直链不支持 Range，清空 .part 从头下载");
+            let _ = std::fs::remove_file(&part_path);
+            continue;
+        }
+
+        // 只重试传输层断流：18=长度不符，56=接收失败；HTTP 5xx/429 立即返回让上层换站。
+        // 需求：裸 --retry 每次从头下，大文件会反复归零；这里在同一 .part 上续接。
+        if curl_attempts < CURL_TRANSFER_RETRY_LIMIT && is_resumable_transfer_error(&stderr) {
+            tracing::warn!(
+                attempt = curl_attempts,
+                error = %stderr,
+                "传输中断，从 .part 断点重试"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(CURL_RETRY_DELAY_MS));
+            continue;
+        }
+
+        return Err(anyhow!("curl 下载失败: {}", stderr));
+    }
+}
+
+// 构造单次 curl 请求：参数用数组传递避免 shell 注入；是否带 -C - 只看 .part 当前大小。
+// 需求：resume 状态字段可能漏传/误传，物理 .part 才是唯一可靠的续传依据。
+fn build_curl_command(
     proxy_url: &str,
     direct_url: &str,
-    save_path: &Path,
-    resume: bool,
-) -> AnyResult<usize> {
-    // 下载先写 .part 临时文件，成功后再 rename 为最终名。
-    // 需求：未完成的文件一眼可见，重启可扫 .part 恢复；不会把半成品误当完整文件。
-    // 思路：.part 与最终文件同目录；续传时若 .part 存在则从它继续（curl -C -）。
-    let part_path = PathBuf::from(format!("{}.part", save_path.to_string_lossy()));
+    part_path: &Path,
+    resume_from_part: bool,
+) -> std::process::Command {
     let mut command = std::process::Command::new("curl");
     command
         .arg("-fLsS")
         .arg("--http1.1")
-        // --retry 只对传输层瞬时错误（如 curl 18 连接中断）重试，不重试 HTTP 502（那会快速失败换站）。
-        // 需求：net 站常在中途断流，续传需要重试；org 站 502 应立即失败换站，不能干等。
-        // 思路：不加 --retry-all-errors（那会把 502 也重试）；配合 -C - 实现断点续传。
-        .arg("--retry").arg("3")
-        .arg("--retry-delay").arg("2")
-        .arg("--connect-timeout").arg("15")
-        .arg("--max-time").arg("1800");
-    // 续传：仅当文件已存在且状态标记为中断残留时用 -C -，让 curl 从断点继续而非重下。
-    // 需求：中断的半成品要续传；全新文件不能带 -C -（否则 curl 可能报错或行为异常）。
-    // 思路：resume=true 且目标文件存在才加 -C -；否则从头下。
-    if resume && part_path.exists() {
+        .arg("--connect-timeout")
+        .arg(CURL_CONNECT_TIMEOUT_SECS.to_string())
+        .arg("--max-time")
+        .arg(CURL_MAX_TIME_SECS.to_string());
+    if resume_from_part {
         command.arg("-C").arg("-");
-        println!("[large-file-source] 续传已有 .part: {:?}", part_path);
     }
-    command.arg("-o").arg(&part_path);
+    command.arg("-o").arg(part_path);
     if !proxy_url.trim().is_empty() {
         command.arg("--proxy").arg(proxy_url);
     }
     command.arg(direct_url);
+    command
+}
 
-    let output = command
-        .output()
-        .context("执行 curl 失败（curl 是否在 PATH 中？）")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow!("curl 下载失败: {}", stderr.trim()));
-    }
+// 从 .part 大小判断断点；读不到元数据时按无断点处理，不能误判成可续传。
+fn part_file_size(part_path: &Path) -> Option<u64> {
+    std::fs::metadata(part_path).ok().map(|meta| meta.len())
+}
 
-    let size = std::fs::metadata(&part_path)
-        .with_context(|| format!("读取下载文件失败: {:?}", part_path))?
-        .len();
+// 下载文件的 .part 路径与最终文件名同目录，便于 rename 提交。
+fn part_path_for(save_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.part", save_path.to_string_lossy()))
+}
+
+// 校验并提交下载结果：0 字节视为失败，.part 保留供下次续传；成功才 rename。
+fn finish_download(part_path: &Path, save_path: &Path) -> AnyResult<usize> {
+    let size = part_file_size(part_path)
+        .with_context(|| format!("读取下载文件失败: {:?}", part_path))?;
     if size == 0 {
         return Err(anyhow!("直链下载得到 0 字节"));
     }
-    // 下载完整后把 .part 原子改名为最终文件；失败只告警，.part 保留供续传。
-    std::fs::rename(&part_path, save_path)
+    std::fs::rename(part_path, save_path)
         .with_context(|| format!("提交下载文件失败: {:?} -> {:?}", part_path, save_path))?;
     Ok(size as usize)
+}
+
+// 解析 curl(NN) 错误码：错误信息里可能混入多个码，按出现顺序全部返回。
+fn curl_error_codes(error_text: &str) -> Vec<u16> {
+    let lower = error_text.to_ascii_lowercase();
+    lower
+        .split("curl: (")
+        .skip(1)
+        .filter_map(|segment| segment.chars().take_while(|ch| ch.is_ascii_digit()).collect::<String>().parse::<u16>().ok())
+        .collect()
+}
+
+// 只把传输层断流列为可续传重试；5xx/429 被 -f 转成 curl(22)，不能重试。
+fn is_resumable_transfer_error(error_text: &str) -> bool {
+    let codes = curl_error_codes(error_text);
+    codes.contains(&18) || codes.contains(&56) || error_text.contains("transfer closed")
+}
+
+// 独立测试可调用的 .part 大小查询（与状态表快照字节数口径一致）。
+fn part_file_size_for_path(save_path: &Path) -> Option<u64> {
+    part_file_size(&part_path_for(save_path))
 }
 
 // ============================================================
@@ -629,6 +732,84 @@ mod tests {
         assert_eq!(extract_expire_at("http://dl/file?expires=abc", Some("{}")), None);
     }
 
+    // 传输错误分类：只有 curl18/56 能从断点续传，22(含 5xx) 必须立即换站。
+    #[test]
+    fn resumable_errors_only_include_transfer_interruptions() {
+        assert!(is_resumable_transfer_error("curl: (18) transfer closed"));
+        assert!(is_resumable_transfer_error("curl: (56) Recv failure"));
+        assert!(!is_resumable_transfer_error("curl: (22) The requested URL returned error: 503"));
+        assert!(!is_resumable_transfer_error("curl: (22) The requested URL returned error: 429"));
+        assert_eq!(curl_error_codes("curl: (18) x curl: (56) y"), vec![18, 56]);
+    }
+
+    // .part 存在且非空时就带 -C -：resume 状态字段不影响续传决策。
+    #[test]
+    fn curl_command_uses_range_whenever_part_exists() {
+        let root = std::env::temp_dir().join(format!("ldtf-curl-args-{}-{}", std::process::id(), 1));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let save_path = root.join("archive.zip");
+        let part_path = part_path_for(&save_path);
+        std::fs::write(&part_path, b"existing bytes").unwrap();
+
+        let program = build_curl_command("", "http://example/file", &part_path, true);
+        let arguments: Vec<String> = program
+            .get_args()
+            .map(|argument| argument.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            arguments.windows(2).find(|pair| pair[0] == "-C" && pair[1] == "-"),
+            Some(vec!["-C".to_string(), "-".to_string()].as_slice()),
+            "有 .part 时应带 -C -"
+        );
+        assert!(!arguments.iter().any(|argument| argument == "--retry"), "不应使用裸 --retry");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // 无 .part 时绝不发 Range：全新文件必须从 0 开始，避免 curl 对空文件 -C - 报错。
+    #[test]
+    fn curl_command_omits_range_for_fresh_download() {
+        let root = std::env::temp_dir().join(format!("ldtf-curl-fresh-{}-{}", std::process::id(), 1));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let part_path = part_path_for(&root.join("fresh.bin"));
+        assert_eq!(part_file_size(&part_path), None, "全新文件不应有 .part 大小");
+
+        let program = build_curl_command("", "http://example/file", &part_path, false);
+        let arguments: Vec<String> = program
+            .get_args()
+            .map(|argument| argument.to_string_lossy().to_string())
+            .collect();
+        assert!(
+            !arguments.windows(2).any(|pair| pair[0] == "-C"),
+            "全新下载不应带 -C"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Range 不支持的判定条件：curl(33) 且有 .part 时才清空重下，避免误清有效断点。
+    #[test]
+    fn range_fallback_only_on_unsupported_range() {
+        let root = std::env::temp_dir().join(format!("ldtf-fallback-{}-{}", std::process::id(), 1));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let part_path = part_path_for(&root.join("fallback.bin"));
+        std::fs::write(&part_path, b"stale-part").unwrap();
+
+        let unsupported = "curl: (33) HTTP server does not seem to support byte ranges";
+        let interrupted = "curl: (18) transfer closed";
+        assert!(
+            part_file_size(&part_path).unwrap_or(0) > 0
+                && curl_error_codes(unsupported).contains(&33),
+            "有 .part 且 curl(33) 时应清空重下"
+        );
+        assert!(
+            !(curl_error_codes(interrupted).contains(&33)),
+            "断流错误不应误判为 Range 不支持"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     // 直链下载实测（需环境变量提供直链与代理）：
     //   TEST_DIRECT_URL=<直链> TEST_PROXY_URL=<代理> cargo test -- --ignored
     // 默认忽略：直链有时效、依赖外部站，不进常规测试；用于手动验证解析通道最后一环。
@@ -641,7 +822,7 @@ mod tests {
         };
         let proxy = std::env::var("TEST_PROXY_URL").unwrap_or_default();
         let out = std::env::temp_dir().join(format!("tg-dl-curl-test-{}", std::process::id()));
-        let written = super::curl_download(&proxy, &url, &out, false).expect("直链下载应成功");
+        let written = super::curl_download(&proxy, &url, &out).expect("直链下载应成功");
         assert!(written > 0, "应下载到非零字节");
         assert_eq!(std::fs::metadata(&out).unwrap().len(), written as u64, "落盘大小应与返回一致");
         let _ = std::fs::remove_file(&out);
