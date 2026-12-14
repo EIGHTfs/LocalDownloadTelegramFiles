@@ -98,12 +98,14 @@ fn manual_link(public_username: &str, message_id: i64) -> String {
     )
 }
 
-// 解析站运行健康度：记录各站被降权到的时刻（到点自动恢复）。
+// 解析站运行健康度：记录各站被降权到的时刻（到点自动恢复），以及同级站点的轮转游标。
 // 需求：动态判定"体验"——某站报错/限流就临时降权，恢复后回到原优先级，不永久剔除。
-// 思路：Mutex<HashMap<站点URL, Instant>>；选择时过滤"仍在惩罚期"的站。
+// 思路：惩罚期用 Mutex<HashMap<站点URL, Instant>>；轮转游标用 Mutex<HashMap<优先级, usize>>，
+//       所有文件共用一份游标（按优先级分组），组内按顺序选、全组轮完重置从头。
 #[derive(Default)]
 pub struct ResolverHealth {
     penalized_until: Mutex<HashMap<String, Instant>>,
+    rotation_cursors: Mutex<HashMap<u8, usize>>,
 }
 
 impl ResolverHealth {
@@ -123,9 +125,10 @@ impl ResolverHealth {
             .unwrap_or(false)
     }
 
-    // 按优先级选一个站：过滤惩罚期站点 → 取最高优先级 → 同级随机。
-    // 需求：限制少体验好的优先级高；优先级相等则随机分担负载；全被降权时退而求其次。
-    // 思路：按优先级降序分组，在第一个"有可用站"的组里随机挑一个。
+    // 按优先级选一个站：过滤惩罚期站点 → 取有可用站的最高优先级组 → 组内顺序轮转。
+    // 需求：限制少体验好的优先级高；优先级相等时按顺序轮转，保证每个站均衡分担。
+    // 思路：按优先级降序找第一个可用组；用全局游标在该组"未惩罚的站点列表"里取一个，
+    //       游标走到末尾即归零；全被降权时退而求其次返回最高级站点保证会试一次。
     pub fn pick(&self, sites: &[ResolverSite]) -> Option<ResolverSite> {
         if sites.is_empty() { return None; }
         let mut max_priority = sites.iter().map(|site| site.priority).max()?;
@@ -135,11 +138,17 @@ impl ResolverHealth {
                 .filter(|site| site.priority == max_priority && !self.is_penalized(&site.base))
                 .collect();
             if !available.is_empty() {
-                // 同级随机：用当前纳秒时间戳取模，避免引入 rand 依赖。
-                let nanos = Instant::now().elapsed().as_nanos()
-                    ^ (&self as *const _ as u64 as u128);
-                let index = (nanos as usize) % available.len();
-                return Some(available[index].clone());
+                // 同级顺序轮转：游标只记已选下标，全组轮完自动归零。
+                // 需求：随机会连续命中同一站，不能保证分担；轮转让组内每站依次承担一次解析。
+                // 思路：惩罚期站点已从 available 中剔除，游标在剩余站点上推进，不会选到被惩罚的站。
+                let mut cursors = self.rotation_cursors.lock().ok()?;
+                let cursor = cursors.entry(max_priority).or_insert(0);
+                if *cursor >= available.len() {
+                    *cursor = 0;
+                }
+                let chosen = available[*cursor].clone();
+                *cursor += 1;
+                return Some(chosen);
             }
             // 该优先级全被降权 → 降一级再试（全被降权时仍返回最高级，保证会试一次）。
             if max_priority == 0 { break; }
@@ -672,25 +681,88 @@ mod tests {
         assert_eq!(health.pick(&sites).unwrap().base, "low.example");
     }
 
-    // 同级随机：两个相同优先级的站都可能被选中（多次采样覆盖两个）。
+    // 轮转公共构造器：同优先级站点的顺序即配置顺序，pick 按该顺序依次选中。
+    fn same_group_sites(bases: &[&str]) -> Vec<ResolverSite> {
+        bases
+            .iter()
+            .map(|base| ResolverSite {
+                priority: 1,
+                base: base.to_string(),
+                protocol: ResolverProtocol::FormToken,
+            })
+            .collect()
+    }
+
+    // 两个同级站：按配置顺序 A→B→A 轮转，全组用完重置。
     #[test]
-    fn health_pick_same_priority_selects_from_group() {
+    fn health_pick_rotates_two_sites_in_order() {
+        use super::ResolverHealth;
+        let sites = same_group_sites(&["a.example", "b.example"]);
+        let health = ResolverHealth::default();
+        assert_eq!(health.pick(&sites).unwrap().base, "a.example");
+        assert_eq!(health.pick(&sites).unwrap().base, "b.example");
+        assert_eq!(health.pick(&sites).unwrap().base, "a.example");
+    }
+
+    // 三个同级站：A→B→C→A，游标到末尾后归零。
+    #[test]
+    fn health_pick_rotates_three_sites_and_resets() {
+        use super::ResolverHealth;
+        let sites = same_group_sites(&["a.example", "b.example", "c.example"]);
+        let health = ResolverHealth::default();
+        let chosen: Vec<String> = (0..4)
+            .map(|_| health.pick(&sites).unwrap().base)
+            .collect();
+        assert_eq!(chosen, ["a.example", "b.example", "c.example", "a.example"]);
+    }
+
+    // 惩罚期站点跳过：A 被降权时只轮 B/C，恢复后按顺序回到 A。
+    #[test]
+    fn health_pick_skips_penalized_site_in_rotation() {
+        use super::ResolverHealth;
+        let sites = same_group_sites(&["a.example", "b.example", "c.example"]);
+        let health = ResolverHealth::default();
+        health.penalize("b.example", Duration::from_secs(300));
+        assert_eq!(health.pick(&sites).unwrap().base, "a.example");
+        assert_eq!(health.pick(&sites).unwrap().base, "c.example");
+        assert_eq!(health.pick(&sites).unwrap().base, "a.example");
+    }
+
+    // 全组惩罚兜底：保持原行为——仍返回最高优先级站点，保证至少尝试一次。
+    #[test]
+    fn health_pick_falls_back_when_whole_group_penalized() {
         use super::ResolverHealth;
         use crate::config::{ResolverProtocol, ResolverSite};
-        let make = |base: &str| ResolverSite {
-            priority: 1,
-            base: base.to_string(),
-            protocol: ResolverProtocol::FormToken,
-        };
-        let sites = vec![make("a.example"), make("b.example")];
+        let sites = vec![
+            ResolverSite { priority: 2, base: "high.example".to_string(), protocol: ResolverProtocol::JsonSameHost },
+            ResolverSite { priority: 1, base: "low.example".to_string(), protocol: ResolverProtocol::FormToken },
+        ];
         let health = ResolverHealth::default();
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..200 {
-            seen.insert(health.pick(&sites).unwrap().base);
-        }
-        assert!(seen.len() >= 1, "同级至少能选到一个站");
-        // 随机性：200 次采样通常覆盖两个；放宽为断言结果都属于该组。
-        assert!(seen.iter().all(|name| name == "a.example" || name == "b.example"));
+        health.penalize("high.example", Duration::from_secs(300));
+        health.penalize("low.example", Duration::from_secs(300));
+        assert_eq!(health.pick(&sites).unwrap().base, "high.example");
+    }
+
+    // 优先级组切换：高优先级被惩罚时转低优先级组，低组内按顺序轮转。
+    #[test]
+    fn health_pick_switches_priority_groups_and_recovers() {
+        use super::ResolverHealth;
+        use crate::config::{ResolverProtocol, ResolverSite};
+        let make = |priority: u8, base: &str| ResolverSite {
+            priority,
+            base: base.to_string(),
+            protocol: if priority == 2 { ResolverProtocol::JsonSameHost } else { ResolverProtocol::FormToken },
+        };
+        let sites = vec![
+            make(2, "high.example"),
+            make(1, "low-a.example"),
+            make(1, "low-b.example"),
+        ];
+        let health = ResolverHealth::default();
+        health.penalize("high.example", Duration::from_secs(300));
+        assert_eq!(health.pick(&sites).unwrap().base, "low-a.example");
+        assert_eq!(health.pick(&sites).unwrap().base, "low-b.example");
+        assert_eq!(health.pick(&sites).unwrap().base, "low-a.example");
     }
 
     // URL 编码：保留安全字符，编码特殊字符。
