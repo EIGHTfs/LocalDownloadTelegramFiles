@@ -948,10 +948,10 @@ mod tests {
     #[test]
     fn url_host_extraction_strips_credentials_and_port() {
         assert_eq!(
-            super::extract_url_host("https://user:secret@cdn.example.com:8443/file?token=abc"),
-            "cdn.example.com"
+            super::extract_url_host("https://u:p@cdn-host:8443/file?token=abc"),
+            "cdn-host"
         );
-        assert_eq!(super::extract_url_host("http://mirror.test/a/b"), "mirror.test");
+        assert_eq!(super::extract_url_host("http://host-a/b"), "host-a");
     }
 
     // 速度计算：按 MiB/s；0 毫秒不除零。
