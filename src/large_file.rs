@@ -175,7 +175,7 @@ async fn resolve_via_site(
     client: &reqwest::Client,
     base: &str,
     telegram_link: &str,
-) -> AnyResult<Option<String>> {
+) -> AnyResult<String> {
     let base = base.trim_end_matches('/');
     let common = |builder: reqwest::RequestBuilder| {
         builder
@@ -197,7 +197,12 @@ async fn resolve_via_site(
             .await
             .context("org file-info 请求失败")?;
         let body = response.text().await.context("读取 org file-info 失败")?;
-        return Ok(direct_from_org(&body, telegram_link).map(|path| format!("{}{}", base, path)));
+        // 解析失败时把站点原始响应体作为错误返回，让错误工厂能分类真实原因
+        // （如 "That post no longer exists" = 确定性失败，不该当限流降权）。
+        return match direct_from_org(&body, telegram_link) {
+            Some(path) => Ok(format!("{}{}", base, path)),
+            None => Err(anyhow!("org file-info 未返回直链，站点响应: {}", body)),
+        };
     }
 
     // net：GET token → POST proxy.php → link。
@@ -222,7 +227,10 @@ async fn resolve_via_site(
         .await
         .context("net 解析请求失败")?;
     let post_body = post_resp.text().await.context("读取 net 解析响应失败")?;
-    Ok(direct_from_net(&post_body))
+    match direct_from_net(&post_body) {
+        Some(link) => Ok(link),
+        None => Err(anyhow!("net proxy.php 未返回直链，站点响应: {}", post_body)),
+    }
 }
 
 // 最小 URL 编码：把需要百分号编码的字符转掉，避免引入额外依赖。
@@ -353,14 +361,10 @@ pub async fn download(
                         // 需求：即使串行，高频请求也会触发限流；持锁内等待保证全局节奏。
                         wait_resolve_interval(resolve_interval_ms).await;
                         match resolve_via_site(client, &base, &telegram_link).await {
-                            Ok(Some(direct)) => direct,
-                            Ok(None) => {
-                                let (kind, action) = error_policy::handle("解析站未返回直链");
-                                tracing::warn!(site = %base, kind = %kind, "解析站未返回直链");
-                                apply_action(health, &base, action);
-                                continue;
-                            }
+                            Ok(direct) => direct,
                             Err(parse_err) => {
+                                // 站点原始响应体已在错误文本里，工厂据此分类真实原因
+                                // （如 post no longer exists = InvalidLink，不该当限流降权）。
                                 let text = format!("{:#}", parse_err);
                                 let (kind, action) = error_policy::handle(&text);
                                 tracing::warn!(site = %base, kind = %kind, error = %text, "解析站解析失败");

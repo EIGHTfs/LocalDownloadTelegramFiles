@@ -68,12 +68,18 @@ pub fn classify(error_text: &str) -> ErrorKind {
     if curl.contains(&18) || lower.contains("transfer closed") {
         return ErrorKind::TransferInterrupted;
     }
-    // 确定性失败：换站没用。
+    // 确定性失败：换站没用（链接本身失效/被封/文件不存在）。
+    // 需求：解析站明确说"post no longer exists / 该链接已被封禁"时是真失败，不是限流，不该降权换站。
     if http.contains(&404)
         || lower.contains("message_not_found")
         || lower.contains("no longer exists")
+        || lower.contains("not found")
         || lower.contains("file is too big")
         || lower.contains("invalid file_id")
+        || lower.contains("banned")
+        || lower.contains("blocked")
+        || lower.contains("已被封禁")
+        || lower.contains("不存在")
     {
         return ErrorKind::InvalidLink;
     }
@@ -183,6 +189,17 @@ mod tests {
         assert_eq!(classify("curl: (22) HTTP 429 Too Many Requests"), ErrorKind::RateLimited);
         assert_eq!(classify("502 Bad Gateway"), ErrorKind::ServerError);
         assert_eq!(classify("curl: (22) The requested URL returned error: 503"), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn classifies_resolver_specific_failures() {
+        // 解析站明确说消息不存在/链接被封：确定性失败，不降权换站。
+        assert_eq!(
+            classify("That post no longer exists. It was most likely deleted, or the channel changed its username"),
+            ErrorKind::InvalidLink
+        );
+        assert_eq!(classify("该链接已被封禁。"), ErrorKind::InvalidLink);
+        assert_eq!(classify("{\"error\":\"message_not_found\"}"), ErrorKind::InvalidLink);
     }
 
     #[test]
