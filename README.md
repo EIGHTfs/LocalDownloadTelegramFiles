@@ -3,7 +3,7 @@
 转发即下载、下完即删的 Telegram Bot（Rust）。
 
 - 免 Telegram API ID：走 Bot API，只需 @BotFather 发的 bot token
-- 平台无关：纯 Rust（reqwest + rustls），无 openssl/C 库依赖，可在 NAS / 电脑 / Termux 构建
+- 平台无关：网络请求用 Rust（reqwest + rustls，无 openssl/C 库依赖）；文件下载调用系统 `curl` 可执行文件（需在 PATH 中），可在 NAS / 电脑 / Termux 构建
 - 自动去重与并发锁：以 Telegram 的 `file_unique_id` 为指纹，状态存 `downloads/.seen.json`；
   同一文件重复转发只下一份；进程内 Mutex + 锁目录双重互斥，防止并发下同一个文件（含多个 bot 进程）；
   中断的半成品标记 `downloading`，下次用 curl `-C -` 续传而非重下
@@ -81,7 +81,7 @@ bash build.sh test
 路径决策（分组子目录、文件名清洗、同名冲突后缀）、大文件手动链接拼接。
 全程不连网络、不读配置、不用真实凭证。
 组织方式（Rust 惯例的混合式）：21 条通过公开 API 验证的用例在独立文件 `tests/message.rs`；
-3 条需访问私有函数的用例内联在 `src/message.rs` / `src/large_file.rs` 的 `#[cfg(test)] mod tests`。
+3 条需访问私有函数的用例内联在 `src/message.rs` 的 `#[cfg(test)] mod tests`；大文件下载模块的私有函数用例在 `src/large_file/tests.rs`。
 
 ## 白名单与共享
 
