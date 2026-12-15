@@ -942,7 +942,25 @@ pub async fn download_file(
     Err(anyhow!("Bot API 下载重试 {} 次仍失败", MAX_ATTEMPTS))
 }
 
-// 发送一条文本消息。
+// 启动时把官方命令清单注册到 Telegram（输入 / 时会显示）。
+// 需求：此前从不调 setMyCommands，Telegram 不知道有哪些命令，用户端命令列表为空。
+// 命令本身在 runtime 里仍有白名单/管理员鉴权，注册到全局只影响"显示"，不放宽权限。
+// chat_id=0 仅作控制面请求的限流键（telegram_post 需要一个 key），不发给 Telegram 业务字段。
+pub async fn register_bot_commands(client: &reqwest::Client, base: &str) -> Result<()> {
+    let commands = json!([
+        { "command": "help", "description": "查看可用命令" },
+        { "command": "mychatid", "description": "查看当前聊天的 ID" },
+        { "command": "switch", "description": "按群开关自动下载：on / off / status" },
+        { "command": "dedup", "description": "去重清理；on / off / status" },
+        { "command": "reload", "description": "热重载解析站配置（管理员）" }
+    ]);
+    let url = format!("{}/setMyCommands", base);
+    telegram_post(client, &url, &commands, "setMyCommands", 0).await?;
+    tracing::info!(count = 5, "已注册 Telegram 命令清单");
+    Ok(())
+}
+
+
 // 需求：/mychatid 回复、下载状态回复（已添加/已完成/跳过重复）都走这里。
 // 思路：reply_to 为 Some 时挂到原消息下，状态回复一眼能对应到哪个转发文件。
 pub async fn send_message(

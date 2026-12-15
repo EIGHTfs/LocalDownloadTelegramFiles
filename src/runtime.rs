@@ -248,6 +248,10 @@ pub fn spawn_retry_ticker(state: &AppState) {
 // 需求：Bot API 一旦确认（offset 推进）就不再返回该 update，先落盘再确认才能防丢；
 //       重启后从上次 offset 继续拉取，并重放未处理完的 update。失败 3 秒重试，不退出进程。
 pub async fn run_loop(state: AppState) {
+    // 启动时注册官方命令清单（输入 / 显示用；命令本身仍按白名单/管理员鉴权）。
+    if let Err(err) = api::register_bot_commands(&state.client, &state.config.base).await {
+        tracing::warn!(error = %err, "注册 Telegram 命令清单失败（不影响命令实际处理）");
+    }
     // 启动重放：上次进程落盘但没处理完的 update（崩溃/被杀场景）。
     replay_pending(&state);
     // getUpdates 失败日志去重：网络持续不通时只记首次失败，恢复时记一次成功，
@@ -320,6 +324,23 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
     let Some((chat_id, message_id)) = tasks::message_identity(msg) else {
         return false;
     };
+
+    // /help：回执命令清单（与启动时 setMyCommands 注册的内容一致）。
+    if let Some(text) = msg.get("text").and_then(|v| v.as_str()) {
+        if text.trim().split_whitespace().next().unwrap_or("").split('@').next().unwrap_or("") == "/help" {
+            let help_text = "可用命令：\n/help 查看帮助\n/mychatid 查看当前聊天 ID\n/switch on|off|status 按群开关自动下载\n/dedup 去重清理；on|off|status 自动去重开关\n/reload 热重载解析站配置（管理员）";
+            let client = state.client.clone();
+            let base = state.config.base.clone();
+            tokio::spawn(async move {
+                if let Err(err) = api::send_ephemeral_status(
+                    &client, &base, chat_id, Some(message_id), help_text, StatusReplyKind::SwitchCommand,
+                ).await {
+                    tracing::warn!(error = %err, "发送 /help 回执失败");
+                }
+            }.instrument(tracing::info_span!("help_command", chat_id, message_id)));
+            return false;
+        }
+    }
 
     // /mychatid 命令：回复当前 chat id，方便使用者把群加入白名单。
     if let Some(text) = msg.get("text").and_then(|v| v.as_str()) {
