@@ -11,7 +11,7 @@
 build.env
 bot_TOKEN
 bot.pid
-config/subscription.txt
+config/subscription.txt*
 config/*.yaml
 config/switches.json
 config/resolvers.json

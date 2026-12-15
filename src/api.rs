@@ -6,7 +6,25 @@ use anyhow::{anyhow, Context, Result};
 use crate::message_policy::{MessagePolicy, StatusReplyKind};
 use crate::pending_deletes::{now_unix_secs, PendingDelete, PendingDeleteStore};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+
+// Bot API 文件体下载的并发上限：代理带宽固定，多个文件同时下会把单任务时间线性拉长、
+// 贴着超时线跑。用信号量限制并发（超出排队），并记录排队等待时间。
+const BOT_API_MAX_CONCURRENT_DOWNLOADS: usize = 2;
+static BOT_API_DOWNLOAD_GATE: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(BOT_API_MAX_CONCURRENT_DOWNLOADS);
+static ACTIVE_BOT_API_DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
+// 文件体流式读取的空闲超时：连续这么久没收到新字节就判死，避免死连接挂到总超时。
+const FILE_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+// 活跃下载计数守卫：drop 时递减，保证异常路径也能还原计数。
+struct ActiveDownloadGuard;
+impl Drop for ActiveDownloadGuard {
+    fn drop(&mut self) {
+        ACTIVE_BOT_API_DOWNLOADS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 // Telegram API 按 chat 独立串行：每个群一个 FIFO 队列（同一 chat 的写请求串行），
 // 不同群互不阻塞。不设固定发送间隔——不做预防性限速；触发 429 时按官方
@@ -324,6 +342,7 @@ pub async fn download_file(
     base: &str,
     file_id: &str,
     save_path: &std::path::Path,
+    attempt: u32,
 ) -> Result<usize> {
     // getFile 只是取元数据（小 JSON），单独用短超时；与文件体下载的超时分开，
     // 这样日志/失败原因能区分"元数据慢"与"下载慢"。
@@ -343,6 +362,7 @@ pub async fn download_file(
     }
     tracing::info!(
         file_id = %file_id,
+        attempt,
         elapsed_ms = metadata_started.elapsed().as_millis() as u64,
         "getFile 元数据完成"
     );
@@ -359,26 +379,63 @@ pub async fn download_file(
         token,
         file_path.trim_start_matches('/')
     );
-    // 文件体下载单独放宽超时：全局 40s 对多任务并发/代理带宽紧张时不够（实测小文件也会超时）。
+    // 并发闸门：限制同时进行的文件体下载数，超出则排队（记录排队等待时间）。
+    let queue_started = std::time::Instant::now();
+    let _permit = BOT_API_DOWNLOAD_GATE
+        .acquire()
+        .await
+        .map_err(|_| anyhow!("下载并发信号量已关闭"))?;
+    let queue_wait_ms = queue_started.elapsed().as_millis() as u64;
+    let active_downloads = ACTIVE_BOT_API_DOWNLOADS.fetch_add(1, Ordering::Relaxed) + 1;
+    let _active_guard = ActiveDownloadGuard;
+
+    // 文件体下载单独放宽总超时（全局 40s 对多任务并发/代理带宽紧张时不够）；
+    // 另加流式空闲超时：连续 FILE_BODY_IDLE_TIMEOUT 没收到新字节就判死，不让死连接挂到 900s。
     let body_started = std::time::Instant::now();
-    let bytes = client
+    let mut response = client
         .get(&file_url)
-        .timeout(std::time::Duration::from_secs(900))
+        .timeout(Duration::from_secs(900))
         .send()
         .await
-        .context("下载文件请求失败")?
-        .bytes()
-        .await
-        .context("读取文件字节失败")?;
+        .context("下载文件请求失败")?;
+    let http_status = response.status();
+    if !http_status.is_success() {
+        return Err(anyhow!("下载文件返回 HTTP {}", http_status));
+    }
+    let mut buffer: Vec<u8> = Vec::new();
+    loop {
+        match tokio::time::timeout(FILE_BODY_IDLE_TIMEOUT, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => buffer.extend_from_slice(&chunk),
+            Ok(Ok(None)) => break,
+            Ok(Err(err)) => return Err(anyhow!(err).context("读取文件字节失败")),
+            Err(_) => {
+                return Err(anyhow!(
+                    "读取文件字节失败：{}s 无新数据（空闲超时）",
+                    FILE_BODY_IDLE_TIMEOUT.as_secs()
+                ));
+            }
+        }
+    }
+    let elapsed_ms = body_started.elapsed().as_millis() as u64;
+    let avg_kbps = if elapsed_ms > 0 {
+        (buffer.len() as u64 * 1000 / elapsed_ms) / 1024
+    } else {
+        0
+    };
     tracing::info!(
         file_id = %file_id,
-        bytes = bytes.len(),
-        elapsed_ms = body_started.elapsed().as_millis() as u64,
+        attempt,
+        http_status = http_status.as_u16(),
+        bytes_written = buffer.len(),
+        elapsed_ms,
+        avg_kbps,
+        active_downloads,
+        queue_wait_ms,
         "文件体下载完成"
     );
-    std::fs::write(save_path, &bytes)
+    std::fs::write(save_path, &buffer)
         .with_context(|| format!("写入文件失败: {:?}", save_path))?;
-    Ok(bytes.len())
+    Ok(buffer.len())
 }
 
 // 发送一条文本消息。

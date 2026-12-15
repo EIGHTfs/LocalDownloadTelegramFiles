@@ -500,7 +500,7 @@ pub async fn download(
     let bot_api_result = if skip_bot_api {
         Err(anyhow!("file is too big: {} bytes", known_size.unwrap_or(0)))
     } else {
-        let mut result = api::download_file(client, api_base, file_id, save_path).await;
+        let mut result = api::download_file(client, api_base, file_id, save_path, 1).await;
         for attempt in 1..=2u32 {
             match &result {
                 Ok(_) => break,
@@ -510,7 +510,7 @@ pub async fn download(
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 }
             }
-            result = api::download_file(client, api_base, file_id, save_path).await;
+            result = api::download_file(client, api_base, file_id, save_path, attempt + 1).await;
         }
         result
     };
