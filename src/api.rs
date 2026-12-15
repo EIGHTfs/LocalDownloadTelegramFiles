@@ -8,17 +8,26 @@ use crate::pending_deletes::{now_unix_secs, PendingDelete, PendingDeleteStore};
 use serde_json::{json, Value};
 use std::time::Duration;
 
-// Telegram API 按 chat 节流：官方限制为群组约 20 条/分钟（单聊约 1 条/秒），
-// sendMessage/deleteMessage 等写请求共享额度；一次性转发几百个文件会瞬间打出几百条 → 429。
-// 需求：所有发往 Telegram 的写请求统一走节流——同一 chat 固定间隔串行；遇到 429 按
-//       parameters.retry_after 退避后重试，不再"猛发后丢了就算"。
-// 思路：全局异步 Mutex 保护 每 chat 上次发送时刻（last+3s 间隔）；在锁内完成请求与重试。
-const TELEGRAM_CHAT_MIN_GAP: Duration = Duration::from_millis(3000);
+// Telegram API 按 chat 独立串行：每个群一个 FIFO 队列（同一 chat 的写请求串行），
+// 不同群互不阻塞。不设固定发送间隔——不做预防性限速；触发 429 时按官方
+// parameters.retry_after（+ jitter）退避后重试同一条消息，等待期间该群队列暂停，
+// 其他群不受影响。官方无 retry_after 字段时用兜底等待（30s）。
+// 需求：曾用全局锁 + 固定 3s 间隔（跨群互相阻塞、正常时白等）；用户要求改为每群独立
+//       + 串行不限速 + 反应式退避，retry_after 动态读取（固定 60s 会欠等或过等）。
 const TELEGRAM_MAX_ATTEMPTS: u32 = 6;
+const TELEGRAM_429_FALLBACK_WAIT_SECS: u64 = 30;
 
-static TELEGRAM_GATE: std::sync::OnceLock<
-    tokio::sync::Mutex<std::collections::HashMap<i64, tokio::time::Instant>>,
-> = std::sync::OnceLock::new();
+// 每个 chat 一把异步锁（串行队列）；外层 std Mutex 只用于取/建锁，不跨 await 持有。
+fn telegram_chat_gate(chat_id: i64) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static GATES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<i64, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let gates = GATES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = gates.lock().unwrap_or_else(|err| err.into_inner());
+    map.entry(chat_id)
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
 
 // 解析 429 响应里的 retry_after（秒）；缺省返回 None。
 fn retry_after_secs(parsed: &Value) -> Option<u64> {
@@ -28,7 +37,8 @@ fn retry_after_secs(parsed: &Value) -> Option<u64> {
         .and_then(Value::as_u64)
 }
 
-// 统一发请求：串行节流 + 429 退避重试；返回解析后的 JSON（已确认 ok=true）。
+// 统一发请求：每 chat 独立串行 + 429 按 retry_after 反应式退避重试；
+// 返回解析后的 JSON（已确认 ok=true）。等待期间持有该 chat 的锁，队列自然暂停。
 async fn telegram_post(
     client: &reqwest::Client,
     url: &str,
@@ -36,16 +46,10 @@ async fn telegram_post(
     api_name: &str,
     chat_id: i64,
 ) -> Result<Value> {
-    let gate = TELEGRAM_GATE.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
-    let mut per_chat = gate.lock().await;
+    let gate = telegram_chat_gate(chat_id);
+    let _serial = gate.lock().await;
     let mut last_failure: Option<String> = None;
     for attempt in 1..=TELEGRAM_MAX_ATTEMPTS {
-        if let Some(prev) = per_chat.get(&chat_id).copied() {
-            let next_allowed = prev + TELEGRAM_CHAT_MIN_GAP;
-            if tokio::time::Instant::now() < next_allowed {
-                tokio::time::sleep_until(next_allowed).await;
-            }
-        }
         let response = client
             .post(url)
             .json(body)
@@ -56,7 +60,6 @@ async fn telegram_post(
             .text()
             .await
             .with_context(|| format!("读取 {} 响应失败", api_name))?;
-        per_chat.insert(chat_id, tokio::time::Instant::now());
         let parsed: Value =
             serde_json::from_str(&text).with_context(|| format!("{} 响应不是合法 JSON", api_name))?;
         if parsed.get("ok") == Some(&Value::Bool(true)) {
@@ -64,16 +67,24 @@ async fn telegram_post(
         }
         let code = parsed.get("error_code").and_then(Value::as_u64).unwrap_or(0);
         if code == 429 {
-            let wait = retry_after_secs(&parsed).unwrap_or(2);
+            let wait = retry_after_secs(&parsed).unwrap_or(TELEGRAM_429_FALLBACK_WAIT_SECS);
+            // 小抖动（0~2s）避免多群同时恢复后再次同步撞限流。
+            let jitter = (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+                % 2000) as u64;
             tracing::warn!(
                 api = api_name,
+                chat_id,
                 attempt,
                 retry_after_secs = wait,
-                "Telegram 限流（429），等待后重试"
+                jitter_ms = jitter,
+                "Telegram 限流（429），按 retry_after 等待后重试"
             );
             last_failure = Some(text.clone());
             if attempt < TELEGRAM_MAX_ATTEMPTS {
-                tokio::time::sleep(Duration::from_secs(wait + 1)).await;
+                tokio::time::sleep(Duration::from_secs(wait) + Duration::from_millis(jitter)).await;
                 continue;
             }
         }
