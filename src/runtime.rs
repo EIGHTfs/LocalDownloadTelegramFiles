@@ -573,7 +573,21 @@ async fn handle_dedup_command(
         return Ok(());
     }
 
-    // 无参数 /dedup（含未知参数走清理，兼容 /dedup@bot 后跟空）：手动清理一次。
+    // 未知参数：回执用法，绝不执行清理（手误 /dedup onn 不应把消息删掉）。
+    if !action.is_empty() && action != "status" && action != "on" && action != "off" {
+        api::send_ephemeral_status(
+            client,
+            base,
+            chat_id,
+            Some(message_id),
+            "用法：/dedup（清理一次） | /dedup on | /dedup off | /dedup status",
+            StatusReplyKind::DedupNotice,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    // 无参数 /dedup（含 /dedup@bot）：手动清理一次。
     // 取走当前 chat 的全部 pending 并清空，逐条删重复文件消息 + bot 跳过回复。
     let pending = dedup_store.take_pending(chat_id)?;
     let cleaned = pending.len();
