@@ -10,6 +10,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+// 去重窗口大小：只保留最近 SEEN_WINDOW 个已见 update_id。
+// 需求：seen 无限增长会让状态文件持续膨胀；主游标 offset 已代表更早的更新被确认，
+//       旧 id 无需长期保留，只需覆盖"乱序/重试"的近期窗口。
+const SEEN_WINDOW: usize = 1000;
+
 // 收件箱状态：offset（已确认位置）、pending（已落盘未处理）、seen（已见过的 update_id）。
 #[derive(Default)]
 struct InboxState {
@@ -42,6 +47,7 @@ impl UpdateInbox {
                             state.seen.insert(n);
                         }
                     }
+                    trim_seen(&mut state);
                 }
             }
         }
@@ -96,6 +102,7 @@ impl UpdateInbox {
         let next_offset = max_update_id + 1;
         let old_offset = state.offset;
         state.offset = next_offset;
+        trim_seen(&mut state);
         if !flush_locked(&self.path, &state) {
             // 落盘失败：回滚 offset 与新增内容，确保下次能重新拉取（宁可重复，不丢）。
             state.offset = old_offset;
@@ -112,16 +119,32 @@ impl UpdateInbox {
         state
             .pending
             .retain(|u| u.get("update_id").and_then(Value::as_i64) != Some(update_id));
+        trim_seen(&mut state);
         let _ = flush_locked(&self.path, &state);
+    }
+}
+
+// 裁剪 seen 窗口：超过 SEEN_WINDOW 时丢弃最旧（最小）的 update_id。
+fn trim_seen(state: &mut InboxState) {
+    if state.seen.len() <= SEEN_WINDOW {
+        return;
+    }
+    let mut ids: Vec<i64> = state.seen.iter().copied().collect();
+    ids.sort_unstable();
+    let drop_count = ids.len() - SEEN_WINDOW;
+    for id in &ids[..drop_count] {
+        state.seen.remove(id);
     }
 }
 
 // 原子写收件箱状态（tmp + rename）；失败返回 false。
 fn flush_locked(path: &Path, state: &InboxState) -> bool {
+    let mut sorted_seen: Vec<i64> = state.seen.iter().copied().collect();
+    sorted_seen.sort_unstable();
     let body = json!({
         "offset": state.offset,
         "pending": state.pending,
-        "seen": state.seen.iter().copied().collect::<Vec<i64>>(),
+        "seen": sorted_seen,
     });
     let tmp = path.with_extension("json.tmp");
     let Ok(text) = serde_json::to_string(&body) else {
@@ -173,6 +196,34 @@ mod tests {
         reloaded.mark_done(10);
         reloaded.mark_done(11);
         assert!(reloaded.pending().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn seen_window_is_bounded_and_sorted() {
+        let dir = fresh_dir("window");
+        let inbox = UpdateInbox::load(&dir);
+        // 分批记录超过窗口数量的 update（窗口 1000，记录 1500 个）。
+        let total = SEEN_WINDOW as i64 + 500;
+        let mut next = 1i64;
+        while next <= total {
+            let end = (next + 99).min(total + 1);
+            let batch: Vec<Value> = (next..end)
+                .map(|id| json!({"update_id": id, "message": {}}))
+                .collect();
+            assert!(inbox.record(&batch));
+            next = end;
+        }
+        // 落盘的 seen 数组应被裁剪到窗口大小，且升序排序。
+        let text = fs::read_to_string(dir.join(".inbox.json")).unwrap();
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        let seen = parsed["seen"].as_array().unwrap();
+        assert_eq!(seen.len(), SEEN_WINDOW);
+        let ids: Vec<i64> = seen.iter().map(|v| v.as_i64().unwrap()).collect();
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "seen 应按升序排列");
+        assert_eq!(*ids.last().unwrap(), total);
+        // offset = max_seen + 1 仍成立。
+        assert_eq!(parsed["offset"].as_i64().unwrap(), total + 1);
         fs::remove_dir_all(dir).unwrap();
     }
 
