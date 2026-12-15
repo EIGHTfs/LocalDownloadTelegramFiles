@@ -4,7 +4,7 @@
 // 思路：tokio::spawn fire-and-forget；状态更新与删消息都在任务内完成；主循环只派发。
 
 use local_download_telegram_files::message_policy::{MessagePolicy, StatusReplyKind};
-use local_download_telegram_files::{api, config::Config, dedup, large_file};
+use local_download_telegram_files::{api, config::{Config, ResolverSite}, dedup, large_file};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,6 +16,7 @@ pub fn spawn_task(
     client: Arc<reqwest::Client>,
     resolver_client: Arc<reqwest::Client>,
     config: Arc<Config>,
+    resolver_sites: Vec<ResolverSite>,
     health: Arc<large_file::ResolverHealth>,
     coordinator: Arc<dedup::DownloadCoordinator>,
     task: dedup::PendingTask,
@@ -54,7 +55,7 @@ pub fn spawn_task(
                     tracing::warn!(error = %err, "发送已添加下载状态回复失败");
                 }
             });
-            let downloaded = process_task(&client, &resolver_client, &config, &health, &coordinator, &task, &save_path, resume).await;
+            let downloaded = process_task(&client, &resolver_client, &config, &resolver_sites, &health, &coordinator, &task, &save_path, resume).await;
             // 下载成功后按配置删消息；失败时保留消息供用户重试。
             // 状态回复：按结果类型给 kind（失败类可配置为 0 秒=不发送），文案保持脱敏不变。
             let kind = if downloaded {
@@ -95,6 +96,7 @@ async fn process_task(
     client: &reqwest::Client,
     resolver_client: &reqwest::Client,
     config: &Config,
+    resolver_sites: &[ResolverSite],
     health: &large_file::ResolverHealth,
     coordinator: &dedup::DownloadCoordinator,
     task: &dedup::PendingTask,
@@ -126,7 +128,7 @@ async fn process_task(
         task.size,
         config.bot_api_max_download_mb,
         &chat_username,
-        &config.resolver_sites,
+        resolver_sites,
         health,
         coordinator,
         &config.download_dir,

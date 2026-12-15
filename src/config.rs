@@ -3,7 +3,7 @@
 // 思路：dotenvy 只填充未设置的变量，终端已设置的环境变量优先级更高；token 支持环境变量与文件两种来源。
 
 use anyhow::{anyhow, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::env;
 use std::fs;
@@ -134,7 +134,7 @@ impl Config {
 // 解析站协议：配置只认这两个名字，代码据此分派具体请求流程，不读站点地址特征。
 // 旧协议命名不副实（没有 HMAC 计算）；新名按"请求体格式 + 直链来源"命名，
 // 既准确又不带站点信息。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResolverProtocol {
     // 两步 REST/JSON：POST 换 token，再拼下载直链。
@@ -144,7 +144,7 @@ pub enum ResolverProtocol {
 }
 
     // 一个解析站的配置项。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResolverSite {
     // 优先级，数值大者优先；超出 u8 范围按无效条目丢弃。
@@ -198,7 +198,21 @@ pub fn load_resolver_sites(config_dir: Option<&Path>) -> Vec<ResolverSite> {
     sites
 }
 
-// 读取环境变量，缺失或空时用默认值。
+// 把解析站配置原子写回磁盘（reload 成功/失败重建时用）。
+// 需求：配置唯一的磁盘权威是 resolvers.json；内存加载后要能写回，坏文件才能"删了重建"。
+pub fn save_resolver_sites(config_dir: Option<&Path>, sites: &[ResolverSite]) -> Result<()> {
+    let dir = config_dir
+        .map(Path::to_path_buf)
+        .or_else(|| env::var_os("RESOLVERS_CONFIG_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("config"));
+    let path = dir.join("resolvers.json");
+    let value = serde_json::to_value(sites).context("序列化解析站配置失败")?;
+    crate::storage::write_json_atomic(&path, &value)
+        .with_context(|| format!("写回解析站配置失败: {:?}", path))?;
+    Ok(())
+}
+
+
 // 需求：集中一处，避免各调用点默认值不一致。
 fn env_or(key: &str, default: &str) -> String {
     match env::var(key) {

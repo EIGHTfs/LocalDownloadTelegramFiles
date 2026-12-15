@@ -201,12 +201,11 @@ pub(super) fn curl_download(
             Some(meta) => format!(" [http_code={} size_download={}]", meta.http_code, meta.size_download),
             None => String::new(),
         };
-        // curl(33) = Range 不被服务端支持：清掉残留 .part 从头下，避免死循环卡在 -C -。
-        // 需求：换站后新直链可能不支持 Range，此时必须从零完整下载。
+        // curl(33) = 直链不支持 Range：保留 .part，把错误交上层换站重新解析
+        // （换站优先，全站都失败才清 .part 从头下）。错误工厂据此返回 NoPenalty + 换站。
         if resume_from_part && curl_error_codes(&stderr).contains(&33) {
-            tracing::warn!(error = %stderr, "直链不支持 Range，清空 .part 从头下载");
-            let _ = std::fs::remove_file(&part_path);
-            continue;
+            tracing::warn!(error = %stderr, "直链不支持 Range，交上层换站重新解析");
+            return Err(anyhow!("curl 下载失败: {}{} [RANGE_UNSUPPORTED]", stderr, meta_note));
         }
 
         // 只重试传输层断流：18=长度不符，56=接收失败；HTTP 5xx/429 立即返回让上层换站。

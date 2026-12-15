@@ -7,7 +7,7 @@
 use local_download_telegram_files::message_policy::StatusReplyKind;
 use crate::tasks;
 use local_download_telegram_files::{
-    api, dedup, dedup_store, inbox, large_file, message, switches,
+    api, dedup, dedup_store, inbox, large_file, message, resolver_store, switches,
 };
 use local_download_telegram_files::dedup_store::PendingDedup;
 use local_download_telegram_files::config::Config;
@@ -32,6 +32,8 @@ pub struct AppState {
     pub inbox: Arc<inbox::UpdateInbox>,
     // 去重状态：per-chat 自动去重开关 + 待清理的重复消息对，默认全关。
     pub dedup_store: Arc<dedup_store::DedupStore>,
+    // 解析站配置：/reload 命令热重载，下载任务取最新快照。
+    pub resolver_store: Arc<resolver_store::ResolverStore>,
 }
 
 impl AppState {
@@ -40,6 +42,7 @@ impl AppState {
         client: reqwest::Client,
         resolver_client: reqwest::Client,
         config: Config,
+        resolver_store: resolver_store::ResolverStore,
         coordinator: dedup::DownloadCoordinator,
         health: large_file::ResolverHealth,
         switch_store: switches::SwitchStore,
@@ -55,6 +58,7 @@ impl AppState {
             switches: Arc::new(switch_store),
             inbox: Arc::new(inbox),
             dedup_store: Arc::new(dedup_store),
+            resolver_store: Arc::new(resolver_store),
         }
     }
 
@@ -85,6 +89,8 @@ impl AppState {
             .map_err(|err| anyhow::anyhow!("构建解析站直连客户端失败: {}", err))?;
         let coordinator = dedup::DownloadCoordinator::new(&config.download_dir);
         let health = large_file::ResolverHealth::default();
+        // 解析站配置：启动时载入内存，之后由 /reload 命令热更新（不必重启）。
+        let resolver_store = resolver_store::ResolverStore::new(None);
         // 全部运行状态统一存 download_dir/state.json（分节）：
         // tasks / inbox / dedup / switches / pending_deletes，不再各自单独文件。
         let switch_store = switches::SwitchStore::new(&config.download_dir);
@@ -96,7 +102,7 @@ impl AppState {
         if let Err(err) = dedup_store.load() {
             tracing::warn!(error = %err, "加载去重状态失败，按空态处理");
         }
-        Ok(Self::new(client, resolver_client, config, coordinator, health, switch_store, inbox, dedup_store))
+        Ok(Self::new(client, resolver_client, config, resolver_store, coordinator, health, switch_store, inbox, dedup_store))
     }
 }
 
@@ -121,6 +127,7 @@ pub fn recover(state: &AppState) {
             state.client.clone(),
             state.resolver_client.clone(),
             state.config.clone(),
+            state.resolver_store.snapshot(),
             state.health.clone(),
             state.coordinator.clone(),
             task,
@@ -197,6 +204,7 @@ pub fn spawn_retry_ticker(state: &AppState) {
     let client = state.client.clone();
     let resolver_client = state.resolver_client.clone();
     let config = state.config.clone();
+    let resolver_store_for_ticker = state.resolver_store.clone();
     let health = state.health.clone();
     let coordinator = state.coordinator.clone();
     tokio::spawn(async move {
@@ -223,6 +231,7 @@ pub fn spawn_retry_ticker(state: &AppState) {
                     client.clone(),
                     resolver_client.clone(),
                     config.clone(),
+                    resolver_store_for_ticker.snapshot(),
                     health.clone(),
                     coordinator.clone(),
                     task,
@@ -387,6 +396,30 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
         }
     }
 
+    // /reload 指令：仅白名单群可用，管理员校验后热重载 resolvers.json（不必重启）。
+    // 需求：/reload 在文件处理之前，避免把命令消息当文件派发；同步主循环不等待，spawn 处理。
+    if let Some(text) = msg.get("text").and_then(|v| v.as_str()) {
+        let first_token = text.split_whitespace().next().unwrap_or("");
+        let command = first_token.split('@').next().unwrap_or("");
+        if command == "/reload" {
+            let owned_msg = msg.clone();
+            let client = state.client.clone();
+            let base = state.config.base.clone();
+            let resolver_store = state.resolver_store.clone();
+            tokio::spawn(
+                async move {
+                    if let Err(err) =
+                        handle_reload_command(&client, &base, &resolver_store, &owned_msg, chat_id, message_id).await
+                    {
+                        tracing::warn!(error = %err, "处理 /reload 指令失败");
+                    }
+                }
+                .instrument(tracing::info_span!("reload_command", chat_id, message_id)),
+            );
+            return false;
+        }
+    }
+
     let Some(meta) = message::extract_file_meta(msg) else {
         return false;
     };
@@ -531,6 +564,7 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
         state.client.clone(),
         state.resolver_client.clone(),
         state.config.clone(),
+        state.resolver_store.snapshot(),
         state.health.clone(),
         state.coordinator.clone(),
         task,
@@ -655,6 +689,39 @@ async fn is_chat_admin(
 // 处理 /dedup 指令：解析动作、校验管理员、手动清理或切换自动开关。
 // 需求：仅管理员可操作；/dedup（无参）=手动清理一次，/dedup on|off=自动开关，status=查询。
 // 思路：所有回复走 ephemeral（自毁）；手动清理取走 pending 后逐条删两类消息。
+// 处理 /reload 指令：管理员校验 → 热重载解析站配置 → 回执结果。
+// 需求：坏文件保留内存好配置并把好配置写回磁盘（删了重建），回执明确说明。
+async fn handle_reload_command(
+    client: &reqwest::Client,
+    base: &str,
+    resolver_store: &resolver_store::ResolverStore,
+    msg: &Value,
+    chat_id: i64,
+    message_id: i64,
+) -> anyhow::Result<()> {
+    let Some(sender_id) = msg
+        .get("from")
+        .and_then(|user| user.get("id"))
+        .and_then(Value::as_i64)
+    else {
+        api::send_ephemeral_status(client, base, chat_id, Some(message_id), "无法识别发送者", StatusReplyKind::SwitchCommand).await?;
+        return Ok(());
+    };
+    if !is_chat_admin(client, base, chat_id, sender_id).await? {
+        api::send_ephemeral_status(client, base, chat_id, Some(message_id), "仅群管理员可使用 /reload", StatusReplyKind::SwitchCommand).await?;
+        return Ok(());
+    }
+    let reply = match resolver_store.reload() {
+        resolver_store::ReloadOutcome::Ok(count) => format!("解析站配置已重载：{} 个站点", count),
+        resolver_store::ReloadOutcome::FailedKeptPrevious(count) => {
+            format!("解析站配置损坏：已保留原配置（{} 个站点）并重建文件", count)
+        }
+    };
+    tracing::info!(chat_id, %reply, "/reload 完成");
+    api::send_ephemeral_status(client, base, chat_id, Some(message_id), &reply, StatusReplyKind::SwitchCommand).await?;
+    Ok(())
+}
+
 async fn handle_dedup_command(
     client: &reqwest::Client,
     base: &str,

@@ -12,6 +12,7 @@ pub enum ErrorKind {
     RateLimited,
     ServerError,
     TransferInterrupted,
+    RangeUnsupported,
     InvalidLink,
     Unknown,
 }
@@ -22,6 +23,7 @@ impl ErrorKind {
             ErrorKind::RateLimited => "rate_limited",
             ErrorKind::ServerError => "server_error",
             ErrorKind::TransferInterrupted => "transfer_interrupted",
+            ErrorKind::RangeUnsupported => "range_unsupported",
             ErrorKind::InvalidLink => "invalid_link",
             ErrorKind::Unknown => "unknown",
         }
@@ -63,6 +65,11 @@ pub fn classify(error_text: &str) -> ErrorKind {
     // 5xx：明确的站点侧故障。
     if http.iter().any(|code| (500..=599).contains(code)) || lower.contains("bad gateway") {
         return ErrorKind::ServerError;
+    }
+    // curl(33) 直链不支持 Range：是这条直链的特性，不是站点故障——换站重新解析可能支持，
+    // 不降权站点。需在 curl(18) 之前判定（两者不会同时出现，但语义上先分清）。
+    if curl.contains(&33) || lower.contains("doesn't seem to support byte ranges") || lower.contains("range unsupported") {
+        return ErrorKind::RangeUnsupported;
     }
     // curl(18) 传输中断：需在 5xx 之后，但早于字节数等无关数字。
     if curl.contains(&18) || lower.contains("transfer closed") {
@@ -160,6 +167,8 @@ pub fn decide(kind: ErrorKind) -> Action {
             duration: TRANSFER_INTERRUPTED_PENALTY,
             retry_other_site: true,
         },
+        // 直链不支持 Range 不该罚站：换站重新解析新直链大概率支持，站点本身没故障。
+        ErrorKind::RangeUnsupported => Action::NoPenalty,
         // 链接类确定性失败：换站没用，不降权站点。
         ErrorKind::InvalidLink => Action::NoPenalty,
         // 未归类错误多来自站点瞬时异常（链接类已知问题都有明确文案归入 InvalidLink）。
@@ -269,5 +278,15 @@ mod tests {
     #[test]
     fn strips_case() {
         assert_eq!(classify("TOO MANY REQUESTS"), ErrorKind::RateLimited);
+    }
+
+    #[test]
+    fn curl_33_is_range_unsupported_without_penalty() {
+        let text = "curl 下载失败: curl: (33) HTTP server doesn't seem to support byte ranges. Cannot resume. [RANGE_UNSUPPORTED]";
+        assert_eq!(classify(text), ErrorKind::RangeUnsupported);
+        assert_eq!(decide(ErrorKind::RangeUnsupported), Action::NoPenalty);
+        // 换成别的 curl 错误（18）仍是传输中断、要降权换站，不能被 33 规则误伤。
+        assert_eq!(classify("curl: (18) transfer closed"), ErrorKind::TransferInterrupted);
+        assert_eq!(classify("curl: (22) The requested URL returned error: 429"), ErrorKind::RateLimited);
     }
 }

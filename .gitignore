@@ -38,3 +38,5 @@ config/.trash/
 node_modules/
 node_modules.orig/
 
+# 备份文件不入库（配置/脚本等编辑时产生的 .bak）
+*.bak

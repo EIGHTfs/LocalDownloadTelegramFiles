@@ -15,5 +15,6 @@ pub mod message_policy;
 pub mod model;
 pub mod pending_deletes;
 pub mod redact;
+pub mod resolver_store;
 pub mod storage;
 pub mod switches;
