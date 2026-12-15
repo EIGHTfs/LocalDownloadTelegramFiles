@@ -1,326 +1,16 @@
-// 运行时模块：共享状态 + 启动恢复 + 长轮询主循环。
-// 需求：把编排逻辑从 main.rs 拆出；主循环只负责收消息/过滤/派发，不碰下载细节。
-// 思路：AppState 持 Arc 包装的共享组件；recover 扫描未完成 tasks 并发续传；
-//       run_loop 用 offset 推进；/mychatid 在白名单之前（未授权群也能查 id），
-//       /switch 在白名单之后、文件处理之前（只有白名单群能切换开关）。
-
-use local_download_telegram_files::message_policy::StatusReplyKind;
+use super::AppState;
+use local_download_telegram_files::message_policy::{self, StatusReplyKind};
 use crate::tasks;
 use local_download_telegram_files::{
-    api, dedup, dedup_store, inbox, large_file, message, resolver_store, switches,
+    api, dedup, dedup_store, message, resolver_store, switches,
 };
 use local_download_telegram_files::dedup_store::PendingDedup;
-use local_download_telegram_files::config::Config;
 use serde_json::{json, Value};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
 use tracing::Instrument;
 
-// 共享运行时状态：供主循环与并发任务持有。
-// 需求：tokio::spawn 要求 'static，故都用 Arc；内部 Mutex 保证线程安全。
-pub struct AppState {
-    pub client: Arc<reqwest::Client>,
-    // 解析站/直链下载用直连 client（不走代理）。
-    pub resolver_client: Arc<reqwest::Client>,
-    pub config: Arc<Config>,
-    pub coordinator: Arc<dedup::DownloadCoordinator>,
-    pub health: Arc<large_file::ResolverHealth>,
-    // 按群自动下载开关：默认关闭，白名单群需管理员 /switch on 才下载。
-    pub switches: Arc<switches::SwitchStore>,
-    // 消息收件箱：update 先落盘再推进 offset，崩溃/重启不丢消息。
-    pub inbox: Arc<inbox::UpdateInbox>,
-    // 去重状态：per-chat 自动去重开关 + 待清理的重复消息对，默认全关。
-    pub dedup_store: Arc<dedup_store::DedupStore>,
-    // 解析站配置：/reload 命令热重载，下载任务取最新快照。
-    pub resolver_store: Arc<resolver_store::ResolverStore>,
-}
 
-impl AppState {
-    // 构造共享状态。
-    pub fn new(
-        client: reqwest::Client,
-        resolver_client: reqwest::Client,
-        config: Config,
-        resolver_store: resolver_store::ResolverStore,
-        coordinator: dedup::DownloadCoordinator,
-        health: large_file::ResolverHealth,
-        switch_store: switches::SwitchStore,
-        inbox: inbox::UpdateInbox,
-        dedup_store: dedup_store::DedupStore,
-    ) -> Self {
-        Self {
-            client: Arc::new(client),
-            resolver_client: Arc::new(resolver_client),
-            config: Arc::new(config),
-            coordinator: Arc::new(coordinator),
-            health: Arc::new(health),
-            switches: Arc::new(switch_store),
-            inbox: Arc::new(inbox),
-            dedup_store: Arc::new(dedup_store),
-            resolver_store: Arc::new(resolver_store),
-        }
-    }
 
-    // 从配置构建运行时（含 HTTP 客户端与代理）。
-    pub async fn from_config(config: Config) -> anyhow::Result<Self> {
-        // 下载并发闸门按配置初始化（Bot API 与 curl 两个通道各自计数）。
-        api::init_bot_api_download_gate(config.bot_api_download_concurrency);
-        large_file::init_download_concurrency(config.curl_download_concurrency);
-        let mut builder = reqwest::Client::builder()
-            .timeout(config.client_timeout)
-            .connect_timeout(config.client_connect_timeout);
-        if !config.proxy_url.trim().is_empty() {
-            let proxy = reqwest::Proxy::all(&config.proxy_url)
-                .map_err(|err| anyhow::anyhow!("代理地址无效 {}: {}", config.proxy_url, err))?;
-            builder = builder.proxy(proxy);
-            tracing::info!(proxy = %config.proxy_url, "使用代理");
-        }
-        let client = builder
-            .build()
-            .map_err(|err| anyhow::anyhow!("构建 HTTP 客户端失败: {}", err))?;
-        // 解析站/直链下载走直连：Telegram 需要代理，但解析站经代理节点 IP 会被 Cloudflare
-        // 拦成 403（实测免费节点全 403），本机直连解析站可用；.no_proxy() 同时屏蔽环境变量代理。
-        let resolver_client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(config.client_timeout)
-            .connect_timeout(config.client_connect_timeout)
-            .build()
-            .map_err(|err| anyhow::anyhow!("构建解析站直连客户端失败: {}", err))?;
-        let coordinator = dedup::DownloadCoordinator::new(&config.download_dir);
-        let health = large_file::ResolverHealth::default();
-        // 解析站配置：启动时载入内存，之后由 /reload 命令热更新（不必重启）。
-        let resolver_store = resolver_store::ResolverStore::new(None);
-        // 全部运行状态统一存 download_dir/state.json（分节）：
-        // tasks / inbox / dedup / switches / pending_deletes，不再各自单独文件。
-        let switch_store = switches::SwitchStore::new(&config.download_dir);
-        if let Err(err) = switch_store.load() {
-            tracing::warn!(error = %err, "加载按群开关失败，按空表处理");
-        }
-        let inbox = inbox::UpdateInbox::load(&config.download_dir);
-        let dedup_store = dedup_store::DedupStore::new(&config.download_dir);
-        if let Err(err) = dedup_store.load() {
-            tracing::warn!(error = %err, "加载去重状态失败，按空态处理");
-        }
-        Ok(Self::new(client, resolver_client, config, resolver_store, coordinator, health, switch_store, inbox, dedup_store))
-    }
-}
-
-// 启动恢复：扫描锁已失效的 downloading 任务，并发续传，不用用户重新转发。
-// 需求：bot 重启后自己恢复未完成下载；状态损坏时扫 .part 告警。
-pub fn recover(state: &AppState) {
-    let recoverable = state.coordinator.recoverable_tasks();
-    if !recoverable.is_empty() {
-    tracing::info!(count = recoverable.len(), "检测到未完成下载任务，自动恢复");
-    for task in recoverable {
-        let span = tracing::info_span!("recover_task", unique_id = %task.file_unique_id);
-        let _guard = span.enter();
-        let (acquired, _) = state.coordinator.try_acquire(&task);
-        if !acquired {
-            tracing::debug!("恢复跳过（锁仍有效或已完成）");
-            continue;
-        }
-        let save_path = PathBuf::from(&task.save_path);
-        tracing::debug!(?save_path, "恢复下载任务");
-        let recover_chat_id = task.chat_id; // 先取出（task 随后被 move 进 spawn_task）
-        tasks::spawn_task(
-            state.client.clone(),
-            state.resolver_client.clone(),
-            state.config.clone(),
-            state.resolver_store.snapshot(),
-            state.health.clone(),
-            state.coordinator.clone(),
-            task,
-            save_path,
-            true, // 恢复即续传
-            recover_chat_id, // 恢复完成也按原群删消息/发状态回复；旧记录无 chat_id 则为 None
-        );
-    }
-    }
-    // .part 兜底告警：只对"没有任何 pending 状态记录"的半成品告警；
-    // 有状态记录的 .part 是正常续传任务（刚才已恢复），不告警。
-    let tracked: std::collections::HashSet<String> = state
-        .coordinator
-        .pending_save_paths()
-        .into_iter()
-        .map(|p| p.trim_start_matches("./").to_string())
-        .collect();
-    for part in dedup::scan_part_files(&state.config.download_dir) {
-        let part_text = part.to_string_lossy().trim_start_matches("./").to_string();
-        let base = part_text.strip_suffix(".part").unwrap_or(&part_text);
-        if !tracked.contains(base) {
-            tracing::warn!(?part, "发现无状态记录的半成品，需人工处理");
-        }
-    }
-}
-
-// 启动恢复：自动去重群里上次崩溃/重启前未完成的"删重复消息"待办。
-// 需求：自动去重的删除原本是 fire-and-forget spawn，重启会丢在途任务、重复消息留群里；
-//       现在删除前先落 pending（dup_message_id + reply_message_id=0），启动时补删。
-pub fn recover_dedup(state: &AppState) {
-    let pending = state.dedup_store.pending_snapshot();
-    let auto_records: Vec<_> = pending
-        .into_iter()
-        .filter(|record| state.dedup_store.is_auto(record.chat_id))
-        .collect();
-    if auto_records.is_empty() {
-        return;
-    }
-    tracing::info!(count = auto_records.len(), "启动恢复：自动去重待清理记录");
-    let client = state.client.clone();
-    let base = state.config.base.clone();
-    let store = state.dedup_store.clone();
-    tokio::spawn(async move {
-        for record in auto_records {
-            let mut ok = true;
-            if record.dup_message_id != 0 {
-                match api::delete_message(&client, &base, record.chat_id, record.dup_message_id).await {
-                    Ok(()) => tracing::info!(message_id = record.dup_message_id, "自动去重恢复：已删除重复文件消息"),
-                    Err(err) => {
-                        ok = false;
-                        tracing::warn!(message_id = record.dup_message_id, error = %err, "自动去重恢复：删除重复文件消息失败");
-                    }
-                }
-            }
-            if record.reply_message_id != 0 {
-                match api::delete_message(&client, &base, record.chat_id, record.reply_message_id).await {
-                    Ok(()) => tracing::info!(message_id = record.reply_message_id, "自动去重恢复：已删除提示回复"),
-                    Err(err) => tracing::warn!(message_id = record.reply_message_id, error = %err, "自动去重恢复：删除提示回复失败"),
-                }
-            }
-            if ok {
-                if let Err(err) = store.remove_pending(record.chat_id, record.dup_message_id) {
-                    tracing::warn!(error = %err, "自动去重恢复：移除待清理记录失败");
-                }
-            }
-        }
-    });
-}
-
-// 后台重试 tick：不等 Telegram 新消息，周期扫描 pending 里"到期且锁失效"的任务重新投递。
-// 需求：失败的任务（mark_failed 保留 pending + retry_at 退避）不能靠"下次转发/重启"才恢复；
-//       独立的内部调度器保证没有新消息时也能继续重试。
-pub fn spawn_retry_ticker(state: &AppState) {
-    let client = state.client.clone();
-    let resolver_client = state.resolver_client.clone();
-    let config = state.config.clone();
-    let resolver_store_for_ticker = state.resolver_store.clone();
-    let health = state.health.clone();
-    let coordinator = state.coordinator.clone();
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(30));
-        loop {
-            ticker.tick().await;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            let due = coordinator.due_retry_tasks(now);
-            if due.is_empty() {
-                continue;
-            }
-            tracing::info!(count = due.len(), "后台 tick：重新投递到期任务");
-            for task in due {
-                let (acquired, _) = coordinator.try_acquire(&task);
-                if !acquired {
-                    continue;
-                }
-                let save_path = std::path::PathBuf::from(&task.save_path);
-                let chat_id = task.chat_id;
-                tasks::spawn_task(
-                    client.clone(),
-                    resolver_client.clone(),
-                    config.clone(),
-                    resolver_store_for_ticker.snapshot(),
-                    health.clone(),
-                    coordinator.clone(),
-                    task,
-                    save_path,
-                    true,
-                    chat_id,
-                );
-            }
-        }
-    });
-}
-
-// 长轮询主循环：收 update → 先落盘 → 再推进 offset（向 Telegram 确认）→ 处理。
-// 需求：Bot API 一旦确认（offset 推进）就不再返回该 update，先落盘再确认才能防丢；
-//       重启后从上次 offset 继续拉取，并重放未处理完的 update。失败 3 秒重试，不退出进程。
-pub async fn run_loop(state: AppState) {
-    // 启动时注册官方命令清单（输入 / 显示用；命令本身仍按白名单/管理员鉴权）。
-    if let Err(err) = api::register_bot_commands(&state.client, &state.config.base).await {
-        tracing::warn!(error = %err, "注册 Telegram 命令清单失败（不影响命令实际处理）");
-    }
-    // 启动重放：上次进程落盘但没处理完的 update（崩溃/被杀场景）。
-    replay_pending(&state);
-    // getUpdates 失败日志去重：网络持续不通时只记首次失败，恢复时记一次成功，
-    // 避免长断网期间每秒一条 WARN 把日志撑爆（完整 logs/ 目录仍逐条记录其它事件）。
-    let mut poll_failed_logged = false;
-    loop {
-        let updates = match api::get_updates(
-            &state.client,
-            &state.config.base,
-            state.inbox.offset(),
-            state.config.poll_timeout,
-        )
-        .await
-        {
-            Ok(value) => {
-                if poll_failed_logged {
-                    tracing::info!("拉取更新已恢复");
-                    poll_failed_logged = false;
-                }
-                value
-            }
-            Err(err) => {
-                if !poll_failed_logged {
-                    tracing::warn!(error = %format!("{:#}", err), "拉取更新失败，3 秒后重试（后续连续失败不再重复记录，恢复时记一次）");
-                    poll_failed_logged = true;
-                }
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                continue;
-            }
-        };
-        let empty = Vec::new();
-        let batch = updates.as_array().unwrap_or(&empty);
-        // 先落盘（原子写成功才推进 offset）；失败不确认，下轮 getUpdates 重取同一批。
-        if !batch.is_empty() {
-            if !state.inbox.record(batch) {
-                tracing::warn!("消息落盘失败，本轮不确认（下轮重试）");
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                continue;
-            }
-            tracing::info!(count = batch.len(), offset = state.inbox.offset(), "收件箱落盘并推进 offset");
-        }
-        replay_pending(&state);
-    }
-}
-
-// 处理收件箱里所有尚未处理的 update（按落盘顺序），逐条标记完成。
-// 需求：处理后再标记 done；若处理中崩溃，重启会重放该 update（可能重复但不丢）。
-fn replay_pending(state: &AppState) {
-    let pending = state.inbox.pending();
-    if !pending.is_empty() {
-        tracing::info!(count = pending.len(), "开始处理收件箱 update");
-    }
-    for update in pending {
-        let update_id = update
-            .get("update_id")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        if let Some(msg) = update.get("message") {
-            handle_message(state, msg);
-        }
-        state.inbox.mark_done(update_id);
-    }
-}
-
-// 处理单条消息：/mychatid → 白名单 → /switch → 开关判断 → 文件任务派发。
-// 需求：/mychatid 在白名单之前（未授权群也能查 id）；/switch 在白名单之后
-//       （只有白名单群能切换，避免乱拉 bot 的群改状态），且都先于文件处理。
-//       返回是否派发了下载任务。
-fn handle_message(state: &AppState, msg: &Value) -> bool {
+pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
     let Some((chat_id, message_id)) = tasks::message_identity(msg) else {
         return false;
     };
@@ -496,7 +186,7 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
         // 自动去重关（默认）：照旧发常驻"跳过重复"提示，但要拿到回复 message_id
         //   记进 pending 供 /dedup 手动清理；delete_after 旧逻辑保持不变。
         let auto_dedup = state.dedup_store.is_auto(chat_id);
-        let reply_text = format!("⏭️ 文件已下载/处理中，跳过重复: {}", meta.name);
+        let reply_text = message_policy::notify_skipped_duplicate(&meta.name);
         let client = state.client.clone();
         let base = state.config.base.clone();
         let dedup_store = state.dedup_store.clone();
@@ -580,7 +270,7 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
     }
     // 收到并占用任务：回执"已读取消息"（仅表示收到该消息，不代表已进入下载）；
     // 真正的"已添加下载"由 tasks.rs 的 spawn_task 在任务启动时回执。
-    spawn_status_reply(state, chat_id, message_id, format!("📥 已读取消息: {}", meta.name), StatusReplyKind::Added);
+    spawn_status_reply(state, chat_id, message_id, message_policy::notify_read_message(&meta.name), StatusReplyKind::Added);
     tasks::spawn_task(
         state.client.clone(),
         state.resolver_client.clone(),
@@ -841,3 +531,4 @@ async fn handle_dedup_command(
     api::send_ephemeral_status(client, base, chat_id, Some(message_id), &reply, StatusReplyKind::DedupNotice).await?;
     Ok(())
 }
+

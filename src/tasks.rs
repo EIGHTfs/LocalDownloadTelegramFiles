@@ -4,7 +4,7 @@
 // 思路：tokio::spawn fire-and-forget；状态更新与删消息都在任务内完成；主循环只派发。
 
 use local_download_telegram_files::message_policy::{MessagePolicy, StatusReplyKind};
-use local_download_telegram_files::{api, config::{Config, ResolverSite}, dedup, large_file};
+use local_download_telegram_files::{api, config::{Config, ResolverSite}, dedup, large_file, message_policy};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -41,7 +41,7 @@ pub fn spawn_task(
             let added_name = task.name.clone();
             let added_message_id = task.message_id;
             tokio::spawn(async move {
-                let added = format!("📥 已添加下载: {}", added_name);
+                let added = message_policy::notify_added_download(&added_name);
                 if let Err(err) = api::send_ephemeral_status(
                     &added_client,
                     &added_base,
@@ -66,7 +66,7 @@ pub fn spawn_task(
             let reply = if downloaded {
                 format!("已完成下载: {}", task.name)
             } else {
-                format!("下载失败，消息已保留待重试: {}", task.name)
+                message_policy::notify_failed_retry(&task.name)
             };
             if let Err(err) = api::send_ephemeral_status(&client, &config.base, chat_id, Some(task.message_id), &reply, kind).await {
                 tracing::warn!(error = %err, "发送下载状态回复失败");

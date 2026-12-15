@@ -1,0 +1,271 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex};
+
+
+use super::{now_unix_secs, CachedLink, PartialLinkState, PendingTask, FAIL_RETRY_DELAY_SECS};
+use super::state::{load_state, save_state};
+
+pub struct DownloadCoordinator {
+    done: Mutex<HashSet<String>>,
+    pending: Mutex<HashMap<String, PendingTask>>,
+    links: Mutex<HashMap<String, CachedLink>>,
+    partial_links: Mutex<HashMap<String, PartialLinkState>>,
+    download_dir: PathBuf,
+}
+
+impl DownloadCoordinator {
+    pub fn new(download_dir: &PathBuf) -> Self {
+        let (done, pending, links, partial_links) = load_state(download_dir);
+        Self {
+            done: Mutex::new(done),
+            pending: Mutex::new(pending),
+            links: Mutex::new(links),
+            partial_links: Mutex::new(partial_links),
+            download_dir: download_dir.clone(),
+        }
+    }
+
+    // 判断某 id 是否已完成（供删消息决策使用）。
+    pub fn is_done(&self, uid: &str) -> bool {
+        self.done.lock()
+            .ok()
+            .map(|done| done.contains(uid))
+            .unwrap_or(false)
+    }
+
+    // 取未过期的缓存直链：命中（存在且 expire_at > 当前 Unix 秒）才返回 Some。
+    // 需求：过期缓存等于没有，调用方应重新解析；判断基于 SystemTime Unix 秒，跨时区一致。
+    // 思路：过期项在读取时顺手从内存清除（惰性清理），不立即触发落盘（下次 flush 时统一写回）。
+    pub fn get_cached_link(&self, unique_id: &str) -> Option<CachedLink> {
+        let mut links = self.links.lock().ok()?;
+        let now = now_unix_secs();
+        match links.get(unique_id) {
+            Some(link) if link.expire_at > now => Some(link.clone()),
+            Some(_) => {
+                links.remove(unique_id);
+                None
+            }
+            None => None,
+        }
+    }
+
+    // 保存解析成功的直链到缓存并落盘，供后续同一文件复用。
+    // 需求：解析次数有限，新直链必须持久化，进程重启后仍可复用；与 done/pending 状态共存兼容。
+    // 思路：写入内存后调用 flush 原子写回 .seen.json；过期项不会写入（save_state 会过滤）。
+    pub fn save_link(&self, unique_id: &str, url: String, expire_at: i64, size: Option<u64>) {
+        {
+            let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+            links.insert(
+                unique_id.to_string(),
+                CachedLink { url, expire_at, size },
+            );
+            let mut partial_links = self.partial_links.lock().unwrap_or_else(|e| e.into_inner());
+            partial_links.remove(unique_id);
+        }
+        self.flush();
+    }
+
+    // 传输中断时保存直链快照：下次同一文件可以直接复用这条直链从 .part 续传。
+    // 需求：断点往往出现在直链解析完成之后；只等下载成功再存会让重启/重转丢掉可用直链。
+    // 思路：写独立的 partial_links 表，成功缓存存在时不覆盖；flush 时再按优先级落盘。
+    pub fn save_partial_link(
+        &self,
+        unique_id: &str,
+        url: String,
+        expire_at: i64,
+        partial_bytes: u64,
+        size: Option<u64>,
+    ) {
+        {
+            let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+            if links.contains_key(unique_id) {
+                return;
+            }
+            let mut partial_links = self.partial_links.lock().unwrap_or_else(|e| e.into_inner());
+            partial_links.insert(
+                unique_id.to_string(),
+                PartialLinkState {
+                    kind: PartialLinkState::marker().to_string(),
+                    url,
+                    expire_at,
+                    partial_bytes,
+                    size,
+                },
+            );
+        }
+        self.flush();
+    }
+
+    // 取中断直链快照：过期项惰性清除，避免重启后拿失效 URL 去续传。
+    pub fn get_partial_link(&self, unique_id: &str) -> Option<PartialLinkState> {
+        let mut partial_links = self.partial_links.lock().ok()?;
+        match partial_links.get(unique_id) {
+            Some(state) if state.expire_at > now_unix_secs() => Some(state.clone()),
+            Some(_) => {
+                partial_links.remove(unique_id);
+                None
+            }
+            None => None,
+        }
+    }
+
+    // 列出 pending 任务的目标保存路径（不含 .part）：供 .part 兜底扫描区分
+    // "有状态记录的续传任务" 与 "真的孤立半成品"。
+    pub fn pending_save_paths(&self) -> Vec<String> {
+        let pending = self.pending.lock().ok().map(|p| p.clone()).unwrap_or_default();
+        pending.values().map(|task| task.save_path.clone()).collect()
+    }
+
+    // 启动时取出所有未完成、且锁无效（进程崩溃残留）的任务，供自动恢复。
+    // 需求：重启后 bot 自己续传，不用用户重新转发。
+    // 思路：过滤 pending 中锁已失效的项（锁有效说明别的进程还在下，不能抢）。
+    pub fn recoverable_tasks(&self) -> Vec<PendingTask> {
+        let pending = self.pending.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        pending
+            .into_values()
+            .filter(|task| !self.lock_alive(&task.file_unique_id))
+            .collect()
+    }
+
+    // 尝试占用下载权，并记录完整上下文。
+    // 返回 (是否获得锁, 续传标记)。
+    pub fn try_acquire(&self, task: &PendingTask) -> (bool, bool) {
+        let uid = &task.file_unique_id;
+        {
+            let done = self.done.lock().ok().map(|g| g.clone()).unwrap_or_default();
+            if done.contains(uid) { return (false, false); }
+        }
+        {
+            let pending = self.pending.lock().ok().map(|g| g.clone()).unwrap_or_default();
+            if pending.contains_key(uid) && self.lock_alive(uid) {
+                return (false, false);
+            }
+        }
+
+        let lock_dir = self.lock_path(uid);
+        if let Some(parent) = lock_dir.parent() { let _ = fs::create_dir_all(parent); }
+        if fs::create_dir(&lock_dir).is_err() {
+            if self.lock_alive(uid) { return (false, false); }
+            let _ = fs::remove_dir_all(&lock_dir);
+            if fs::create_dir(&lock_dir).is_err() { return (false, false); }
+        }
+        let _ = fs::write(lock_dir.join("pid"), std::process::id().to_string());
+
+        let was_interrupted = {
+            let pending = self.pending.lock().ok().map(|g| g.clone()).unwrap_or_default();
+            let p = pending.contains_key(uid);
+            let mut pending_mut = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending_mut.insert(uid.clone(), task.clone());
+            p
+        };
+        self.flush();
+        (true, was_interrupted)
+    }
+
+    // 下载成功：转 done、清 pending、释放锁。
+    pub fn mark_done(&self, uid: &str) {
+        {
+            let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+            done.insert(uid.to_string());
+        }
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.remove(uid);
+        }
+        self.flush();
+        self.release_lock(uid);
+    }
+
+    // 下载失败：保留 pending（供重启后自动重试），只释放锁。
+    // 需求：Bot API 无历史消息接口，失败消息无法靠"下次转发"找回；
+    //       状态表是唯一任务清单，失败后必须留着，重启 recoverable_tasks 才能扫到并续传。
+    // .part 与直链缓存同时保留，续传从断点接。
+    pub fn mark_failed(&self, uid: &str) {
+        // 不删 pending——保留完整任务上下文供恢复；设下次重试时间（退避），
+        // 由后台 tick / 启动恢复在到期后重新投递。
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(task) = pending.get_mut(uid) {
+                task.retry_at = now_unix_secs() + FAIL_RETRY_DELAY_SECS;
+            }
+        }
+        self.flush();
+        self.release_lock(uid);
+    }
+
+    // 到期可重试的任务（pending 里锁已失效且 retry_at <= now）。
+    // 需求：失败任务不能等 Telegram 新消息触发才恢复；后台 tick 周期扫描这里重新投递。
+    pub fn due_retry_tasks(&self, now: i64) -> Vec<PendingTask> {
+        let pending = self.pending.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        pending
+            .into_values()
+            .filter(|task| !self.lock_alive(&task.file_unique_id))
+            .filter(|task| task.retry_at == 0 || task.retry_at <= now)
+            .collect()
+    }
+
+    // 落盘当前状态。
+    fn flush(&self) {
+        let done = self.done.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        let pending = self.pending.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        let links = self.links.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        let partial_links = self.partial_links.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(err) = save_state(&self.download_dir, &done, &pending, &links, &partial_links) {
+            eprintln!("保存下载状态失败: {}", err);
+        }
+    }
+
+    pub(crate) fn lock_path(&self, uid: &str) -> PathBuf {
+        self.download_dir.join(".locks").join(safe_lock_name(uid))
+    }
+
+    // 锁是否有效：pid 文件记录的进程仍存活（/proc/<pid> 存在）。
+    fn lock_alive(&self, uid: &str) -> bool {
+        let pid_file = self.lock_path(uid).join("pid");
+        let pid = match fs::read_to_string(pid_file) {
+            Ok(text) => match text.trim().parse::<u32>() { Ok(pid) => pid, Err(_) => return false },
+            Err(_) => return false,
+        };
+        Path::new(&format!("/proc/{}", pid)).exists()
+    }
+
+    fn release_lock(&self, uid: &str) {
+        let _ = fs::remove_dir_all(self.lock_path(uid));
+    }
+}
+
+// 清洗 unique_id 为安全目录名。
+pub(super) fn safe_lock_name(uid: &str) -> String {
+    let cleaned: String = uid.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    if cleaned.is_empty() { "unknown".to_string() } else { cleaned }
+}
+
+// .part 文件兜底：扫描下载目录里的 *.part，生成可恢复的 PendingTask 骨架。
+// 需求：状态表丢失/损坏时，仍能从半成品文件恢复（但没有 message_id，无法换站，只能原直链续传）。
+// 思路：.part 文件名去掉后缀 = 目标文件名；按目录结构推断来源；unique_id 无法反推，用文件名 hash 代替。
+pub fn scan_part_files(download_dir: &Path) -> Vec<PathBuf> {
+    let mut result = Vec::new();
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if path.file_name().and_then(|n| n.to_str()) == Some(".trash") { continue; }
+                    walk(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("part") {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    walk(download_dir, &mut result);
+    result
+}
+
+// ============================================================
+// 单元测试：状态机与锁的纯逻辑。
+// ============================================================

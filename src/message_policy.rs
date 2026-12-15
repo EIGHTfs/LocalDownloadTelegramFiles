@@ -152,3 +152,23 @@ impl MessagePolicy {
         }
     }
 }
+
+// 通知文案集中定义：把散落在 tasks/runtime 的用户可见文案收口，便于以后统一改措辞。
+// 需求意图：只做字符串收敛，参数与格式保持逐字节不变，不改变任何行为。
+
+pub fn notify_read_message(file_name: &str) -> String {
+    format!("📥 已读取消息: {}", file_name)
+}
+
+pub fn notify_added_download(file_name: &str) -> String {
+    format!("📥 已添加下载: {}", file_name)
+}
+
+pub fn notify_skipped_duplicate(file_name: &str) -> String {
+    format!("⏭️ 文件已下载/处理中，跳过重复: {}", file_name)
+}
+
+pub fn notify_failed_retry(file_name: &str) -> String {
+    format!("下载失败，消息已保留待重试: {}", file_name)
+}
+
