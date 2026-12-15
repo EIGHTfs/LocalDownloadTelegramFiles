@@ -520,8 +520,10 @@ pub async fn download(
             return Ok(DownloadOutcome::Downloaded(size));
         }
         Err(err) => {
-            // 以前这里静默降级，日志里看不到小文件为什么走了解析站；现在把原因记下来。
-            tracing::warn!(error = %format!("{:#}", err), "Bot API 下载失败，降级尝试解析站");
+            // 已知大文件跳过 Bot API 时上面已记过原因，不重复告警；其余失败记录原因。
+            if !skip_bot_api {
+                tracing::warn!(error = %format!("{:#}", err), "Bot API 下载失败，降级尝试解析站");
+            }
             // 通道 2：自动解析站（多站 + 优先级 + 同级随机 + 动态健康度）。
             // 需求：限制少体验好的站优先；某站报错/限流就临时降权并换下一个站。
             // 思路：逐个候选站尝试（每次重新 pick，跳过惩罚期站点），成功即返回；全失败才降级手动链接。

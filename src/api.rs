@@ -350,8 +350,10 @@ pub async fn download_file(
         token,
         file_path.trim_start_matches('/')
     );
+    // 文件下载单独放宽超时：全局 40s 对多任务并发/代理带宽紧张时不够（实测小文件也会超时）。
     let bytes = client
         .get(&file_url)
+        .timeout(std::time::Duration::from_secs(900))
         .send()
         .await
         .context("下载文件请求失败")?
