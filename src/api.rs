@@ -157,6 +157,54 @@ pub async fn send_ephemeral_status(
     Ok(())
 }
 
+// 发一条状态消息并把新消息 id 返回给调用方：不安排自毁，也不登记待删清单。
+// 需求：去重功能需要拿到 bot 回复的 message_id 记入 pending 供 /dedup 手动清理；
+//       既有 send_ephemeral_status 对 SkippedDuplicate 是常驻且丢弃 id，不能改它，
+//       故另开这条"只发不管"的路径，由调用方决定消息后续命运。
+pub async fn send_status_with_id(
+    client: &reqwest::Client,
+    base: &str,
+    chat_id: i64,
+    reply_to: Option<i64>,
+    text: &str,
+) -> Result<i64> {
+    send_message(client, base, chat_id, text, reply_to).await
+}
+
+// 发一条提示并在 TTL 后自毁：TTL 按 kind 从策略查；TTL=0 时不发送。
+// 需求：自动去重模式检测到重复后发一条提示，要求"发完自动销毁、不常驻"。
+// 思路：复用 send_ephemeral_status 的登记 + 定时删除机制（pending_deletes + spawn），
+//       但独立实现以避开 SkippedDuplicate/Failed 的常驻硬编码分支。
+pub async fn send_self_destruct_hint(
+    client: &reqwest::Client,
+    base: &str,
+    chat_id: i64,
+    reply_to: Option<i64>,
+    text: &str,
+    kind: StatusReplyKind,
+) -> Result<()> {
+    let ttl_secs = MessagePolicy::global().status_reply_ttl_secs(kind);
+    if MessagePolicy::global().should_skip_status_reply(kind) {
+        tracing::info!(?kind, "去重提示按策略跳过发送（TTL=0）");
+        return Ok(());
+    }
+    let message_id = send_message(client, base, chat_id, text, reply_to).await?;
+    let store = PendingDeleteStore::global();
+    let delete_at = now_unix_secs() + ttl_secs;
+    if let Err(err) = store.add(PendingDelete { chat_id, message_id, delete_at }) {
+        tracing::warn!(message_id, error = %err, "登记去重提示待删记录失败");
+    }
+    spawn_ephemeral_delete(
+        client,
+        base,
+        store,
+        chat_id,
+        message_id,
+        std::time::Duration::from_secs(ttl_secs as u64),
+    );
+    Ok(())
+}
+
 // 启动时恢复未过期的待删消息：按各自 delete_at 剩余时间 spawn 删除任务。
 // 需求意图：重启窗口内发出的状态回复不能因为进程退出而永久留在群里；
 //           已过期条目由 store.load() 过滤掉，这里只处理未来到期的记录。

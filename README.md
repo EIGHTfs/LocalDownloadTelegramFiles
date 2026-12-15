@@ -200,6 +200,24 @@ tail -f logs/*.jsonl | jq -C .
 可用 `SWITCHES_CONFIG_DIR` 环境变量改配置目录；文件损坏时按空表（全部关闭）处理。
 所有 `/switch` 回复与状态回复一致，**30 秒后自动销毁**。
 
+## 去重命令 /dedup（0.3.0）
+
+所有操作仅群管理员/群主可用，回复 30 秒自毁：
+
+- `/dedup`（无参数）：手动清理一次——删除本群已记录的「重复文件消息 + bot 的
+  "跳过重复"回复」两条，回 `已清理 N 组`。清理后记录即清空，不会重复删。
+- `/dedup on`：开启自动去重——检测到重复时直接删重复文件消息，并发一条提示后自动销毁（不常驻）。
+- `/dedup off`：关闭自动去重（默认关）——重复时照旧发常驻"跳过重复"回复。
+- `/dedup status`：查询当前自动去重开关状态。
+
+自动去重默认关。待清理记录与开关状态存 `config/dedup.json`
+（可用 `DEDUP_CONFIG_DIR` 改目录），进程重启后仍保留；文件损坏时按空态处理。
+注意：自动去重发的提示 TTL 由 `config/message_policy.json` 的
+`status_reply_ttl_secs.dedup_notice` 控制（默认 30 秒，0=不发）。
+
+**限制**：Telegram Bot API 没有"列出群消息"接口，本命令只能清理功能上线后、
+已记录 message_id 的重复消息；上线前已存在的重复消息无法删除。
+
 ## 文档索引
 
 - [协议命名](docs/协议命名.md)
@@ -218,6 +236,7 @@ tail -f logs/*.jsonl | jq -C .
 - `src/api.rs`：Telegram Bot API 调用（getUpdates/getFile/download/delete/sendMessage）
 - `src/message.rs`：消息解析（文件提取、来源群识别、路径决策）
 - `src/dedup.rs`：下载状态机 + 进程内 Mutex + 跨进程锁目录（do not modify while another bot is running）
+- `src/dedup_store.rs`：/dedup 的 per-chat 自动开关与待清理记录（config/dedup.json）
 - `src/model.rs`：数据结构
 - `tool/`：代理与构建工具（mihomo、用户态 gcc 脚本，均不入库）
 - `downloads/`：下载落盘目录（自动生成，被忽略）

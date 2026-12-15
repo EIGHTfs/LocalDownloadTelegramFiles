@@ -16,6 +16,7 @@ config/*.yaml
 config/switches.json
 config/resolvers.json
 config/pending_deletes.json
+config/dedup.json
 config/message_policy.json
 downloads/
 

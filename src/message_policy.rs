@@ -18,6 +18,8 @@ pub enum StatusReplyKind {
     Failed,
     SkippedDuplicate,
     SwitchCommand,
+    // 自动去重时发的"已删除重复消息"提示：走定时自毁，TTL 复用策略配置。
+    DedupNotice,
 }
 
 // 删原消息策略：按下载结果类型决定是否删除用户转发的原消息。
@@ -52,6 +54,7 @@ pub struct StatusReplyPolicy {
     pub failed: i64,
     pub skipped_duplicate: i64,
     pub switch_command: i64,
+    pub dedup_notice: i64,
 }
 
 impl Default for StatusReplyPolicy {
@@ -62,6 +65,7 @@ impl Default for StatusReplyPolicy {
             failed: 30,
             skipped_duplicate: 30,
             switch_command: 30,
+            dedup_notice: 30,
         }
     }
 }
@@ -127,6 +131,7 @@ impl MessagePolicy {
             StatusReplyKind::Failed => self.status_reply_ttl_secs.failed,
             StatusReplyKind::SkippedDuplicate => self.status_reply_ttl_secs.skipped_duplicate,
             StatusReplyKind::SwitchCommand => self.status_reply_ttl_secs.switch_command,
+            StatusReplyKind::DedupNotice => self.status_reply_ttl_secs.dedup_notice,
         };
         ttl.max(0)
     }
@@ -143,6 +148,7 @@ impl MessagePolicy {
             StatusReplyKind::Failed => self.delete_original.failed,
             StatusReplyKind::SkippedDuplicate => self.delete_original.skipped_duplicate,
             StatusReplyKind::SwitchCommand => self.delete_original.switch_off,
+            StatusReplyKind::DedupNotice => false,
         }
     }
 }

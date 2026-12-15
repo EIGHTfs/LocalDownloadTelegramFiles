@@ -6,7 +6,10 @@
 
 use local_download_telegram_files::message_policy::StatusReplyKind;
 use crate::tasks;
-use local_download_telegram_files::{api, dedup, inbox, large_file, message, switches};
+use local_download_telegram_files::{
+    api, dedup, dedup_store, inbox, large_file, message, switches,
+};
+use local_download_telegram_files::dedup_store::PendingDedup;
 use local_download_telegram_files::config::Config;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -25,6 +28,8 @@ pub struct AppState {
     pub switches: Arc<switches::SwitchStore>,
     // 消息收件箱：update 先落盘再推进 offset，崩溃/重启不丢消息。
     pub inbox: Arc<inbox::UpdateInbox>,
+    // 去重状态：per-chat 自动去重开关 + 待清理的重复消息对，默认全关。
+    pub dedup_store: Arc<dedup_store::DedupStore>,
 }
 
 impl AppState {
@@ -36,6 +41,7 @@ impl AppState {
         health: large_file::ResolverHealth,
         switch_store: switches::SwitchStore,
         inbox: inbox::UpdateInbox,
+        dedup_store: dedup_store::DedupStore,
     ) -> Self {
         Self {
             client: Arc::new(client),
@@ -44,6 +50,7 @@ impl AppState {
             health: Arc::new(health),
             switches: Arc::new(switch_store),
             inbox: Arc::new(inbox),
+            dedup_store: Arc::new(dedup_store),
         }
     }
 
@@ -76,7 +83,19 @@ impl AppState {
             tracing::warn!(error = %err, "加载按群开关失败，按空表处理");
         }
         let inbox = inbox::UpdateInbox::load(&config.download_dir);
-        Ok(Self::new(client, config, coordinator, health, switch_store, inbox))
+        // 去重状态文件放配置目录（默认 ./config，可用 DEDUP_CONFIG_DIR 覆盖）。
+        // 需求：默认关 + 重启保留 pending；坏文件按空态，load 的 Err 只告警不阻断启动。
+        let dedup_config_dir = PathBuf::from(
+            std::env::var("DEDUP_CONFIG_DIR")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "config".to_string()),
+        );
+        let dedup_store = dedup_store::DedupStore::new(&dedup_config_dir);
+        if let Err(err) = dedup_store.load() {
+            tracing::warn!(error = %err, "加载去重状态失败，按空态处理");
+        }
+        Ok(Self::new(client, config, coordinator, health, switch_store, inbox, dedup_store))
     }
 }
 
@@ -234,6 +253,31 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
         }
     }
 
+    // /dedup 指令：仅白名单群可用，且必须在文件处理之前。
+    // 需求：/dedup=手动清理一次，/dedup on|off=自动去重开关（默认关），status=查询。
+    //       仅群管理员可操作；异步校验管理员后 spawn，同步主循环不等待。
+    if let Some(text) = msg.get("text").and_then(|v| v.as_str()) {
+        let first_token = text.split_whitespace().next().unwrap_or("");
+        let command = first_token.split('@').next().unwrap_or("");
+        if command == "/dedup" {
+            let owned_msg = msg.clone();
+            let client = state.client.clone();
+            let base = state.config.base.clone();
+            let dedup_store = state.dedup_store.clone();
+            tokio::spawn(
+                async move {
+                    if let Err(err) =
+                        handle_dedup_command(&client, &base, &dedup_store, &owned_msg, chat_id, message_id).await
+                    {
+                        tracing::warn!(error = %err, "处理 /dedup 指令失败");
+                    }
+                }
+                .instrument(tracing::info_span!("dedup_command", chat_id, message_id)),
+            );
+            return false;
+        }
+    }
+
     let Some(meta) = message::extract_file_meta(msg) else {
         return false;
     };
@@ -283,23 +327,68 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
     let (acquired, resume) = state.coordinator.try_acquire(&task);
     if !acquired {
         tracing::debug!("跳过（已完成或正在下载中）");
-        // 重复转发也给用户明确反馈：文件已下载/正在下载，无需重复处理。
-        spawn_status_reply(state, chat_id, message_id, format!("⏭️ 文件已下载/处理中，跳过重复: {}", meta.name), StatusReplyKind::SkippedDuplicate);
-        // 跳过重复消息时是否删原消息：delete_after 总开关 + 策略 skipped_duplicate 决定。
-        // 需求意图：配置允许时避免重复消息留在群里；默认 false 不改既有行为。
-        if state.config.delete_after
-            && local_download_telegram_files::message_policy::MessagePolicy::global()
-                .delete_original(StatusReplyKind::SkippedDuplicate)
-        {
-            let client = state.client.clone();
-            let base = state.config.base.clone();
-            tokio::spawn(async move {
-                match api::delete_message(&client, &base, chat_id, message_id).await {
-                    Ok(()) => tracing::debug!(message_id, "已删除重复消息的原消息"),
-                    Err(err) => tracing::warn!(message_id, error = %err, "删除重复消息的原消息失败"),
+        // 自动去重开：真删重复文件消息 + 发一条自毁提示，不记 pending。
+        // 自动去重关（默认）：照旧发常驻"跳过重复"提示，但要拿到回复 message_id
+        //   记进 pending 供 /dedup 手动清理；delete_after 旧逻辑保持不变。
+        let auto_dedup = state.dedup_store.is_auto(chat_id);
+        let reply_text = format!("⏭️ 文件已下载/处理中，跳过重复: {}", meta.name);
+        let client = state.client.clone();
+        let base = state.config.base.clone();
+        let dedup_store = state.dedup_store.clone();
+        let delete_after = state.config.delete_after;
+        tokio::spawn(
+            async move {
+                if auto_dedup {
+                    // 提示按策略自毁，不常驻；用 DedupNotice 的 TTL（默认 30s）。
+                    // 先发提示再删重复消息：reply_to 指向尚存在的消息，避免 Telegram 拒绝挂回复。
+                    if let Err(err) = api::send_self_destruct_hint(
+                        &client, &base, chat_id, Some(message_id), &reply_text, StatusReplyKind::DedupNotice,
+                    ).await {
+                        tracing::warn!(error = %err, "发送自动去重提示失败");
+                    }
+                    // 自动模式：删除重复文件消息。
+                    match api::delete_message(&client, &base, chat_id, message_id).await {
+                        Ok(()) => tracing::debug!(message_id, "自动去重：已删除重复文件消息"),
+                        Err(err) => tracing::warn!(message_id, error = %err, "自动去重：删除重复文件消息失败"),
+                    }
+                    return;
                 }
-            });
-        }
+                // 默认（自动关）：保持"跳过重复"回复常驻——用 send_status_with_id 直接发，
+                //   拿到 message_id 记入 pending 供手动 /dedup 清理（既有可见行为不变）。
+                // 策略 TTL=0 时沿用既有语义：该类型回复不发送（也不记 pending），
+                //   但仍执行下面的 delete_after 逻辑（与原路径一致）。
+                let skip_reply = local_download_telegram_files::message_policy::MessagePolicy::global()
+                    .should_skip_status_reply(StatusReplyKind::SkippedDuplicate);
+                if skip_reply {
+                    tracing::info!("跳过重复回复按策略关闭，不发送、不记 pending");
+                } else {
+                    match api::send_status_with_id(&client, &base, chat_id, Some(message_id), &reply_text).await {
+                        Ok(reply_message_id) => {
+                            if let Err(err) = dedup_store.add_pending(PendingDedup {
+                                chat_id,
+                                dup_message_id: message_id,
+                                reply_message_id,
+                            }) {
+                                tracing::warn!(error = %err, "记录待清理重复消息失败");
+                            }
+                        }
+                        Err(err) => tracing::warn!(error = %err, "发送跳过重复提示失败"),
+                    }
+                }
+                // 跳过重复消息时是否删原消息：delete_after 总开关 + 策略 skipped_duplicate 决定。
+                // 需求意图：默认 false 不改既有行为。
+                if delete_after
+                    && local_download_telegram_files::message_policy::MessagePolicy::global()
+                        .delete_original(StatusReplyKind::SkippedDuplicate)
+                {
+                    match api::delete_message(&client, &base, chat_id, message_id).await {
+                        Ok(()) => tracing::debug!(message_id, "已删除重复消息的原消息"),
+                        Err(err) => tracing::warn!(message_id, error = %err, "删除重复消息的原消息失败"),
+                    }
+                }
+            }
+            .instrument(tracing::info_span!("dedup_handle", chat_id, message_id)),
+        );
         return false;
     }
     if resume {
@@ -429,4 +518,76 @@ async fn is_chat_admin(
         .and_then(Value::as_str)
         .unwrap_or("");
     Ok(status == "administrator" || status == "creator")
+}
+
+// 处理 /dedup 指令：解析动作、校验管理员、手动清理或切换自动开关。
+// 需求：仅管理员可操作；/dedup（无参）=手动清理一次，/dedup on|off=自动开关，status=查询。
+// 思路：所有回复走 ephemeral（自毁）；手动清理取走 pending 后逐条删两类消息。
+async fn handle_dedup_command(
+    client: &reqwest::Client,
+    base: &str,
+    dedup_store: &dedup_store::DedupStore,
+    msg: &Value,
+    chat_id: i64,
+    message_id: i64,
+) -> anyhow::Result<()> {
+    let text = msg.get("text").and_then(Value::as_str).unwrap_or("");
+    let action = text.split_whitespace().nth(1).map(str::trim).unwrap_or("");
+
+    // 发送者身份从 message.from.id 取；缺失则无法校验管理员。
+    let Some(sender_id) = msg
+        .get("from")
+        .and_then(|user| user.get("id"))
+        .and_then(Value::as_i64)
+    else {
+        api::send_ephemeral_status(client, base, chat_id, Some(message_id), "无法识别发送者", StatusReplyKind::DedupNotice).await?;
+        return Ok(());
+    };
+    if !is_chat_admin(client, base, chat_id, sender_id).await? {
+        api::send_ephemeral_status(client, base, chat_id, Some(message_id), "仅群管理员可使用 /dedup", StatusReplyKind::DedupNotice).await?;
+        return Ok(());
+    }
+
+    // 查询：回当前自动开关状态（默认关）。
+    if action == "status" {
+        let enabled = dedup_store.is_auto(chat_id);
+        let reply = if enabled {
+            "自动去重：开启"
+        } else {
+            "自动去重：关闭（默认）"
+        };
+        api::send_ephemeral_status(client, base, chat_id, Some(message_id), reply, StatusReplyKind::DedupNotice).await?;
+        return Ok(());
+    }
+
+    // 自动开关：on/off 原子落盘。
+    if action == "on" || action == "off" {
+        let enabled = action == "on";
+        dedup_store.set_auto(chat_id, enabled)?;
+        let reply = if enabled {
+            "自动去重已开启：检测到重复将直接删重复消息"
+        } else {
+            "自动去重已关闭：重复消息将对记入待清理清单"
+        };
+        api::send_ephemeral_status(client, base, chat_id, Some(message_id), reply, StatusReplyKind::DedupNotice).await?;
+        return Ok(());
+    }
+
+    // 无参数 /dedup（含未知参数走清理，兼容 /dedup@bot 后跟空）：手动清理一次。
+    // 取走当前 chat 的全部 pending 并清空，逐条删重复文件消息 + bot 跳过回复。
+    let pending = dedup_store.take_pending(chat_id)?;
+    let cleaned = pending.len();
+    for record in pending {
+        match api::delete_message(client, base, chat_id, record.dup_message_id).await {
+            Ok(()) => tracing::debug!(message_id = record.dup_message_id, "手动清理：已删重复消息"),
+            Err(err) => tracing::warn!(message_id = record.dup_message_id, error = %err, "手动清理：删重复消息失败"),
+        }
+        match api::delete_message(client, base, chat_id, record.reply_message_id).await {
+            Ok(()) => tracing::debug!(message_id = record.reply_message_id, "手动清理：已删跳过回复"),
+            Err(err) => tracing::warn!(message_id = record.reply_message_id, error = %err, "手动清理：删跳过回复失败"),
+        }
+    }
+    let reply = format!("已清理 {} 组重复", cleaned);
+    api::send_ephemeral_status(client, base, chat_id, Some(message_id), &reply, StatusReplyKind::DedupNotice).await?;
+    Ok(())
 }
