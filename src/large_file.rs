@@ -1002,6 +1002,15 @@ fn build_curl_command(
     command.arg("-o").arg(part_path);
     if !proxy_url.trim().is_empty() {
         command.arg("--proxy").arg(proxy_url);
+    } else {
+        // 直连：curl 会读取环境变量代理（进程由 dotenvy 注入 HTTPS_PROXY），
+        // 经代理会被 Cloudflare 拦成 403，所以子进程里清掉这些变量并显式禁用代理。
+        for name in [
+            "http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+        ] {
+            command.env_remove(name);
+        }
+        command.arg("--noproxy").arg("*");
     }
     command.arg(direct_url);
     command
