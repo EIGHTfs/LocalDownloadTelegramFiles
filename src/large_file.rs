@@ -467,6 +467,9 @@ fn skip_bot_api_for(known_size: Option<u64>) -> bool {
 // 思路：逐通道尝试，失败继续下一个；全部拿不到时返回 NeedsManual{url:None}，不抛错给业务层。
 pub async fn download(
     client: &reqwest::Client,
+    // 解析站/直链下载用直连 client（不走代理）：Telegram 需要代理，但解析站经代理
+    // 节点 IP 会被 Cloudflare 拦成 403（实测免费节点全 403），本机直连解析站可用。
+    resolver_client: &reqwest::Client,
     api_base: &str,
     file_id: &str,
     unique_id: &str,
@@ -476,7 +479,6 @@ pub async fn download(
     resolver_sites: &[ResolverSite],
     health: &ResolverHealth,
     coordinator: &DownloadCoordinator,
-    proxy_url: &str,
     download_dir: &Path,
     save_path: &Path,
     _resume: bool,
@@ -539,7 +541,7 @@ pub async fn download(
                 if let Some(cached) = coordinator.get_cached_link(cache_key) {
                     // 缓存命中：不再单独打"下载路径"，开始尝试事件里带 cache=hit 与站点信息。
                     match download_via_curl_blocking(
-                        proxy_url,
+                        "",
                         &cached.url,
                         save_path,
                         unique_id,
@@ -565,7 +567,7 @@ pub async fn download(
                     // 需求：.part 与直链要配对保留，否则用户重新转发只能从头下。
                     // 部分缓存：partial_bytes 并入"开始下载尝试"日志，避免丢失续传诊断信息。
                     match download_via_curl_blocking(
-                        proxy_url,
+                        "",
                         &partial.url,
                         save_path,
                         unique_id,
@@ -614,7 +616,7 @@ pub async fn download(
                             interval_ms = site.interval_ms,
                             "发起解析（冷却起点）"
                         );
-                        match resolve_via_site(client, &site, &telegram_link).await {
+                        match resolve_via_site(resolver_client, &site, &telegram_link).await {
                             Ok((direct, expected_size)) => {
                                 // "解析通道成功"已合并进下载阶段的"开始下载尝试"事件。
                                 (direct, expected_size, site.clone())
@@ -655,7 +657,7 @@ pub async fn download(
                     // "解析出直链"合并进"开始下载尝试"：完整 URL 只在 DEBUG 输出，
                     // 不再每条 INFO 都带（token/签名不进常规日志）。
                     match download_via_curl_blocking(
-                        proxy_url,
+                        "",
                         &direct,
                         save_path,
                         unique_id,
@@ -691,13 +693,13 @@ pub async fn download(
                             if matches!(site.protocol, ResolverProtocol::JsonSameHost) {
                                 if let Some(poll_path) = poll_path_from_error(&error_text) {
                                     let poll_url = resolve_poll_url(base, &poll_path);
-                                    match poll_queued_download(client, &poll_url, message_id).await {
+                                    match poll_queued_download(resolver_client, &poll_url, message_id).await {
                                         Ok(()) => {
                                             // 排队就绪：重新请求原 download URL（token 已指向准备好的文件），
                                             // poll 响应本身不含直链字段。
                                             let real_direct_owned = direct.clone();
                                             match download_via_curl_blocking(
-                                                proxy_url,
+                                                "",
                                                 &direct,
                                                 save_path,
                                                 unique_id,

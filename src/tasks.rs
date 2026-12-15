@@ -14,6 +14,7 @@ use tracing::Instrument;
 // 需求：单文件卡住不堵其它消息；Span 绑定 message_id/unique_id，任务内日志自动带上下文。
 pub fn spawn_task(
     client: Arc<reqwest::Client>,
+    resolver_client: Arc<reqwest::Client>,
     config: Arc<Config>,
     health: Arc<large_file::ResolverHealth>,
     coordinator: Arc<dedup::DownloadCoordinator>,
@@ -55,7 +56,7 @@ pub fn spawn_task(
                     }
                 });
             }
-            let downloaded = process_task(&client, &config, &health, &coordinator, &task, &save_path, resume).await;
+            let downloaded = process_task(&client, &resolver_client, &config, &health, &coordinator, &task, &save_path, resume).await;
             // 下载成功后按配置删消息；失败时保留消息供用户重试。
             if let Some(chat_id) = chat_id {
                 // 状态回复：按结果类型给 kind（失败类可配置为 0 秒=不发送），文案保持脱敏不变。
@@ -96,6 +97,7 @@ pub fn spawn_task(
 // 需求：主循环与启动恢复共用同一逻辑；Err 只告警不让 bot 退出。
 async fn process_task(
     client: &reqwest::Client,
+    resolver_client: &reqwest::Client,
     config: &Config,
     health: &large_file::ResolverHealth,
     coordinator: &dedup::DownloadCoordinator,
@@ -105,6 +107,7 @@ async fn process_task(
 ) -> bool {
     let outcome = match large_file::download(
         client,
+        resolver_client,
         &config.base,
         &task.file_id,
         &task.file_unique_id,
@@ -114,7 +117,6 @@ async fn process_task(
         &config.resolver_sites,
         health,
         coordinator,
-        &config.proxy_url,
         &config.download_dir,
         save_path,
         resume,

@@ -21,6 +21,8 @@ use tracing::Instrument;
 // 需求：tokio::spawn 要求 'static，故都用 Arc；内部 Mutex 保证线程安全。
 pub struct AppState {
     pub client: Arc<reqwest::Client>,
+    // 解析站/直链下载用直连 client（不走代理）。
+    pub resolver_client: Arc<reqwest::Client>,
     pub config: Arc<Config>,
     pub coordinator: Arc<dedup::DownloadCoordinator>,
     pub health: Arc<large_file::ResolverHealth>,
@@ -36,6 +38,7 @@ impl AppState {
     // 构造共享状态。
     pub fn new(
         client: reqwest::Client,
+        resolver_client: reqwest::Client,
         config: Config,
         coordinator: dedup::DownloadCoordinator,
         health: large_file::ResolverHealth,
@@ -45,6 +48,7 @@ impl AppState {
     ) -> Self {
         Self {
             client: Arc::new(client),
+            resolver_client: Arc::new(resolver_client),
             config: Arc::new(config),
             coordinator: Arc::new(coordinator),
             health: Arc::new(health),
@@ -68,6 +72,14 @@ impl AppState {
         let client = builder
             .build()
             .map_err(|err| anyhow::anyhow!("构建 HTTP 客户端失败: {}", err))?;
+        // 解析站/直链下载走直连：Telegram 需要代理，但解析站经代理节点 IP 会被 Cloudflare
+        // 拦成 403（实测免费节点全 403），本机直连解析站可用；.no_proxy() 同时屏蔽环境变量代理。
+        let resolver_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(config.client_timeout)
+            .connect_timeout(config.client_connect_timeout)
+            .build()
+            .map_err(|err| anyhow::anyhow!("构建解析站直连客户端失败: {}", err))?;
         let coordinator = dedup::DownloadCoordinator::new(&config.download_dir);
         let health = large_file::ResolverHealth::default();
         // 全部运行状态统一存 download_dir/state.json（分节）：
@@ -81,7 +93,7 @@ impl AppState {
         if let Err(err) = dedup_store.load() {
             tracing::warn!(error = %err, "加载去重状态失败，按空态处理");
         }
-        Ok(Self::new(client, config, coordinator, health, switch_store, inbox, dedup_store))
+        Ok(Self::new(client, resolver_client, config, coordinator, health, switch_store, inbox, dedup_store))
     }
 }
 
@@ -104,6 +116,7 @@ pub fn recover(state: &AppState) {
         let recover_chat_id = task.chat_id; // 先取出（task 随后被 move 进 spawn_task）
         tasks::spawn_task(
             state.client.clone(),
+            state.resolver_client.clone(),
             state.config.clone(),
             state.health.clone(),
             state.coordinator.clone(),
@@ -179,6 +192,7 @@ pub fn recover_dedup(state: &AppState) {
 //       独立的内部调度器保证没有新消息时也能继续重试。
 pub fn spawn_retry_ticker(state: &AppState) {
     let client = state.client.clone();
+    let resolver_client = state.resolver_client.clone();
     let config = state.config.clone();
     let health = state.health.clone();
     let coordinator = state.coordinator.clone();
@@ -204,6 +218,7 @@ pub fn spawn_retry_ticker(state: &AppState) {
                 let chat_id = task.chat_id;
                 tasks::spawn_task(
                     client.clone(),
+                    resolver_client.clone(),
                     config.clone(),
                     health.clone(),
                     coordinator.clone(),
@@ -498,6 +513,7 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
     spawn_status_reply(state, chat_id, message_id, format!("📥 已读取消息: {}", meta.name), StatusReplyKind::Added);
     tasks::spawn_task(
         state.client.clone(),
+        state.resolver_client.clone(),
         state.config.clone(),
         state.health.clone(),
         state.coordinator.clone(),
