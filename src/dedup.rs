@@ -39,7 +39,7 @@ const FAIL_RETRY_DELAY_SECS: i64 = 60;
 
 // 状态文件路径：下载目录下的 .seen.json（历史名字，兼容旧版本）。
 fn state_file(download_dir: &Path) -> PathBuf {
-    download_dir.join(".seen.json")
+    crate::storage::state_path_for(download_dir)
 }
 
 // 已解析直链的缓存项：url 为可直接交给 curl 的下载链接，expire_at 为 Unix 秒过期时刻。
@@ -99,16 +99,9 @@ pub fn load_state(
     HashMap<String, PartialLinkState>,
 ) {
     let path = state_file(download_dir);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(_) => return (HashSet::new(), HashMap::new(), HashMap::new(), HashMap::new()),
-    };
-    let value: Value = match serde_json::from_str(&text) {
-        Ok(value) => value,
-        Err(err) => {
-            eprintln!("下载状态文件解析失败（将重建）: {}", err);
-            return (HashSet::new(), HashMap::new(), HashMap::new(), HashMap::new());
-        }
+    let value: Value = match crate::storage::load_section(&path, crate::storage::SECTION_TASKS) {
+        Some(value) => value,
+        None => return (HashSet::new(), HashMap::new(), HashMap::new(), HashMap::new()),
     };
     let mut done = HashSet::new();
     let mut pending = HashMap::new();
@@ -280,8 +273,7 @@ fn save_state(
             "size": partial.size,
         }));
     }
-    let text = serde_json::to_string_pretty(&Value::Object(object)).context("序列化下载状态失败")?;
-    crate::storage::write_text_atomic(&path, &text)
+    crate::storage::save_section(&path, crate::storage::SECTION_TASKS, &Value::Object(object))
         .with_context(|| format!("提交状态文件失败: {:?}", path))?;
     Ok(())
 }
@@ -579,7 +571,7 @@ mod tests {
     #[test]
     fn load_state_reads_done_and_pending() {
         let dir = fresh_test_dir("state");
-        fs::write(state_file(&dir), r#"{"UID_DONE":"done","UID_PEND":{"status":"downloading","file_id":"F","file_unique_id":"UID_PEND","message_id":9,"name":"n.zip","save_path":"p"}}"#).unwrap();
+        fs::write(state_file(&dir), r#"{"tasks":{"UID_DONE":"done","UID_PEND":{"status":"downloading","file_id":"F","file_unique_id":"UID_PEND","message_id":9,"name":"n.zip","save_path":"p"}}}"#).unwrap();
         let (done, pending, links, _partial_links) = load_state(&dir);
         assert!(done.contains("UID_DONE"));
         let task = pending.get("UID_PEND").expect("pending 应加载");
@@ -593,7 +585,7 @@ mod tests {
     #[test]
     fn load_state_reads_legacy_array_as_done() {
         let dir = fresh_test_dir("legacy");
-        fs::write(state_file(&dir), r#"["X","Y"]"#).unwrap();
+        fs::write(state_file(&dir), r#"{"tasks":["X","Y"]}"#).unwrap();
         let (done, pending, links, _partial_links) = load_state(&dir);
         assert!(done.contains("X") && done.contains("Y"));
         assert!(pending.is_empty());
@@ -610,7 +602,7 @@ mod tests {
         fs::write(
             state_file(&dir),
             format!(
-                r#"{{"UID_LIVE":{{"status":"direct_link","url":"http://live","expire_at":{}}},"UID_OLD":{{"status":"direct_link","url":"http://old","expire_at":{}}}}}"#,
+                r#"{{"tasks":{{"UID_LIVE":{{"status":"direct_link","url":"http://live","expire_at":{}}},"UID_OLD":{{"status":"direct_link","url":"http://old","expire_at":{}}}}}}}"#,
                 future, past
             ),
         )
@@ -706,6 +698,7 @@ mod tests {
         fs::write(
             state_file(&dir),
             serde_json::json!({
+              "tasks": {
                 "UID_OLD": {
                     "status": CACHE_STATUS,
                     "url": "http://old/file",
@@ -734,6 +727,7 @@ mod tests {
                     "partial_bytes": 128,
                     "size": 0
                 }
+              }
             })
             .to_string(),
         )

@@ -495,11 +495,24 @@ pub async fn download(
         );
     }
     // 通道 1：Bot API 直下。
-    // 思路：命中即返回；失败（大文件/网络抖动）不在此处定性，交给后续通道兜底。
+    // 小文件优先走 Bot API（不占解析额度）；超时/网络抖动等瞬时失败重试 2 次
+    // （file is too big 是确定性失败，不重试）；全失败才降级解析站并记录原因。
     let bot_api_result = if skip_bot_api {
         Err(anyhow!("file is too big: {} bytes", known_size.unwrap_or(0)))
     } else {
-        api::download_file(client, api_base, file_id, save_path).await
+        let mut result = api::download_file(client, api_base, file_id, save_path).await;
+        for attempt in 1..=2u32 {
+            match &result {
+                Ok(_) => break,
+                Err(err) => {
+                    // 超过 20MB 的已在 skip_bot_api_for 之前跳过，走到这里的失败都是瞬时错误，直接重试。
+                    tracing::warn!(attempt, error = %format!("{:#}", err), "Bot API 下载失败，重试");
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+            }
+            result = api::download_file(client, api_base, file_id, save_path).await;
+        }
+        result
     };
     match bot_api_result {
         Ok(size) => {
@@ -507,6 +520,8 @@ pub async fn download(
             return Ok(DownloadOutcome::Downloaded(size));
         }
         Err(err) => {
+            // 以前这里静默降级，日志里看不到小文件为什么走了解析站；现在把原因记下来。
+            tracing::warn!(error = %format!("{:#}", err), "Bot API 下载失败，降级尝试解析站");
             // 通道 2：自动解析站（多站 + 优先级 + 同级随机 + 动态健康度）。
             // 需求：限制少体验好的站优先；某站报错/限流就临时降权并换下一个站。
             // 思路：逐个候选站尝试（每次重新 pick，跳过惩罚期站点），成功即返回；全失败才降级手动链接。

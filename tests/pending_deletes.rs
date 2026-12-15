@@ -83,7 +83,7 @@ fn expired_entries_are_filtered_on_load() {
 #[test]
 fn broken_file_is_tolerated_as_empty() {
     let dir = temp_config_dir();
-    let path = dir.join("pending_deletes.json");
+    let path = local_download_telegram_files::storage::state_path_for(&dir);
     fs::write(&path, "{ not json").expect("写坏文件失败");
     let store = PendingDeleteStore::new(&dir);
     assert!(
@@ -103,7 +103,7 @@ fn broken_file_is_tolerated_as_empty() {
     fs::write(
         &path,
         format!(
-            r#"[{{"chat_id":-100123,"message_id":11,"delete_at":{}}},{{"bad":true}},[1,2]]"#,
+            r#"{{"pending_deletes":[{{"chat_id":-100123,"message_id":11,"delete_at":{}}},{{"bad":true}},[1,2]]}}"#,
             future
         ),
     )
@@ -136,5 +136,5 @@ fn write_is_atomic_and_leaves_no_temp_file() {
     // 最终文件必须是可解析的完整 JSON 数组。
     let content = fs::read_to_string(&path).expect("读状态文件失败");
     let parsed: serde_json::Value = serde_json::from_str(&content).expect("状态文件应是合法 JSON");
-    assert!(parsed.is_array(), "状态文件顶层应是数组");
+    assert!(parsed["pending_deletes"].is_array(), "状态文件应有 pending_deletes 数组分节");
 }

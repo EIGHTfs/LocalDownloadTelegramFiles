@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 // 开关状态文件名：固定在配置目录下，真实文件被 .gitignore 排除，仓库只保留 example 模板。
-const SWITCHES_FILE_NAME: &str = "switches.json";
 
 // 按群开关存储。
 // 需求：主循环是同步函数、后台任务是异步，多处读写同一份状态，故内部用 Mutex 串行化。
@@ -25,7 +24,7 @@ impl SwitchStore {
     // 用配置目录构造存储：path = <config_dir>/switches.json。
     pub fn new(config_dir: &Path) -> Self {
         Self {
-            path: config_dir.join(SWITCHES_FILE_NAME),
+            path: crate::storage::state_path_for(config_dir),
             state: Mutex::new(HashMap::new()),
         }
     }
@@ -64,20 +63,9 @@ impl SwitchStore {
 // 思路：逐字段解析，值必须是 bool、键必须是可解析的 i64；跳过坏项而非整体失败。
 fn read_switches(path: &Path) -> Result<HashMap<i64, bool>> {
     let mut result = HashMap::new();
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(result),
-        Err(err) => {
-            tracing::warn!(error = %err, ?path, "读取开关文件失败，按空表处理");
-            return Ok(result);
-        }
-    };
-    let parsed: Value = match serde_json::from_str(&content) {
-        Ok(value) => value,
-        Err(err) => {
-            tracing::warn!(error = %err, ?path, "开关文件不是合法 JSON，按空表处理");
-            return Ok(result);
-        }
+    let Some(parsed) = crate::storage::load_section::<Value>(path, crate::storage::SECTION_SWITCHES)
+    else {
+        return Ok(result);
     };
     let Some(object) = parsed.as_object() else {
         tracing::warn!(?path, "开关文件顶层不是对象，按空表处理");
@@ -109,9 +97,7 @@ fn write_switches_atomic(path: &Path, states: &HashMap<i64, bool>) -> Result<()>
     for (chat_id, enabled) in states {
         object.insert(chat_id.to_string(), json!(enabled));
     }
-    let content = serde_json::to_string_pretty(&Value::Object(object))
-        .context("序列化开关状态失败")?;
-    crate::storage::write_text_atomic(path, &content)
+    crate::storage::save_section(path, crate::storage::SECTION_SWITCHES, &Value::Object(object))
         .with_context(|| format!("原子替换开关文件失败: {:?}", path))?;
     Ok(())
 }

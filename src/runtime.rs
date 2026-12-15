@@ -70,28 +70,14 @@ impl AppState {
             .map_err(|err| anyhow::anyhow!("构建 HTTP 客户端失败: {}", err))?;
         let coordinator = dedup::DownloadCoordinator::new(&config.download_dir);
         let health = large_file::ResolverHealth::default();
-        // 开关状态文件放在配置目录（默认 ./config，可用 SWITCHES_CONFIG_DIR 覆盖）。
-        // 需求：默认关闭，坏文件容错为空表，故 load 的 Err 只告警不阻断启动。
-        let switch_config_dir = PathBuf::from(
-            std::env::var("SWITCHES_CONFIG_DIR")
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| "config".to_string()),
-        );
-        let switch_store = switches::SwitchStore::new(&switch_config_dir);
+        // 全部运行状态统一存 download_dir/state.json（分节）：
+        // tasks / inbox / dedup / switches / pending_deletes，不再各自单独文件。
+        let switch_store = switches::SwitchStore::new(&config.download_dir);
         if let Err(err) = switch_store.load() {
             tracing::warn!(error = %err, "加载按群开关失败，按空表处理");
         }
         let inbox = inbox::UpdateInbox::load(&config.download_dir);
-        // 去重状态文件放配置目录（默认 ./config，可用 DEDUP_CONFIG_DIR 覆盖）。
-        // 需求：默认关 + 重启保留 pending；坏文件按空态，load 的 Err 只告警不阻断启动。
-        let dedup_config_dir = PathBuf::from(
-            std::env::var("DEDUP_CONFIG_DIR")
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| "config".to_string()),
-        );
-        let dedup_store = dedup_store::DedupStore::new(&dedup_config_dir);
+        let dedup_store = dedup_store::DedupStore::new(&config.download_dir);
         if let Err(err) = dedup_store.load() {
             tracing::warn!(error = %err, "加载去重状态失败，按空态处理");
         }

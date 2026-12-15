@@ -52,7 +52,7 @@ fn set_and_reload_round_trip() {
 #[test]
 fn broken_file_is_tolerated_as_empty() {
     let dir = temp_config_dir();
-    let path = dir.join("switches.json");
+    let path = local_download_telegram_files::storage::state_path_for(&dir);
     fs::write(&path, "{ this is not json").expect("写坏文件失败");
     let store = SwitchStore::new(&dir);
     store.load().expect("坏文件不应让 load 失败");
@@ -68,10 +68,10 @@ fn broken_file_is_tolerated_as_empty() {
 #[test]
 fn invalid_entries_are_skipped() {
     let dir = temp_config_dir();
-    let path = dir.join("switches.json");
+    let path = local_download_telegram_files::storage::state_path_for(&dir);
     fs::write(
         &path,
-        r#"{"-100123":true,"not_a_number":true,"-100456":"yes"}"#,
+        r#"{"switches":{"-100123":true,"not_a_number":true,"-100456":"yes"}}"#,
     )
     .expect("写混合文件失败");
     let store = SwitchStore::new(&dir);
@@ -91,6 +91,6 @@ fn atomic_write_leaves_valid_json() {
     let path = store.path();
     let raw = fs::read_to_string(path).expect("开关文件应存在");
     let parsed: serde_json::Value = serde_json::from_str(&raw).expect("落盘内容必须是合法 JSON");
-    assert_eq!(parsed.get("-100123").and_then(|v| v.as_bool()), Some(true));
-    assert_eq!(parsed.get("-100456").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(parsed["switches"].get("-100123").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(parsed["switches"].get("-100456").and_then(|v| v.as_bool()), Some(true));
 }

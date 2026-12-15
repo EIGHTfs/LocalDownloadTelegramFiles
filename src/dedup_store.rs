@@ -12,7 +12,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-const DEDUP_FILE_NAME: &str = "dedup.json";
 
 // 一组待清理记录：重复文件消息与 bot 的"跳过重复"回复成对出现。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,7 +39,7 @@ impl DedupStore {
     // 用配置目录构造：path = <config_dir>/dedup.json。
     pub fn new(config_dir: &Path) -> Self {
         Self {
-            path: config_dir.join(DEDUP_FILE_NAME),
+            path: crate::storage::state_path_for(config_dir),
             state: Mutex::new(DedupFile::default()),
         }
     }
@@ -110,20 +109,12 @@ impl DedupStore {
 
 // 读文件：不存在/非法 JSON/顶层非对象都按空态；逐字段过滤坏项。
 fn read_dedup_file(path: &Path) -> Result<DedupFile> {
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(DedupFile::default()),
-        Err(err) => {
-            tracing::warn!(error = %err, ?path, "读取去重状态失败，按空态处理");
-            return Ok(DedupFile::default());
-        }
-    };
-    let parsed: serde_json::Value = match serde_json::from_str(&content) {
-        Ok(value) => value,
-        Err(err) => {
-            tracing::warn!(error = %err, ?path, "去重状态文件损坏，按空态处理");
-            return Ok(DedupFile::default());
-        }
+    let parsed: serde_json::Value = match crate::storage::load_section(
+        path,
+        crate::storage::SECTION_DEDUP,
+    ) {
+        Some(value) => value,
+        None => return Ok(DedupFile::default()),
     };
     let Some(object) = parsed.as_object() else {
         tracing::warn!(?path, "去重状态顶层不是对象，按空态处理");
@@ -153,8 +144,7 @@ fn write_dedup_file(path: &Path, state: &DedupFile) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("创建去重状态目录失败: {:?}", parent))?;
     }
-    let content = serde_json::to_string_pretty(state).context("序列化去重状态失败")?;
-    crate::storage::write_text_atomic(path, &content)
+    crate::storage::save_section(path, crate::storage::SECTION_DEDUP, state)
         .with_context(|| format!("原子替换去重状态文件失败: {:?}", path))?;
     Ok(())
 }

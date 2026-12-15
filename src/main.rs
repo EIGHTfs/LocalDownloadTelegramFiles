@@ -21,6 +21,8 @@ async fn main() -> Result<()> {
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "日志系统就绪");
 
     let config = Config::load()?;
+    // 统一状态文件在 download_dir/state.json；先登记全局状态目录（pending_deletes 等无配置上下文的用到）。
+    local_download_telegram_files::storage::set_state_dir(config.download_dir.clone());
 
     // 重启窗口内发出的状态回复不能永久留在群里：用配置里的 base + 一个轻量 reqwest client
     // 恢复未过期的定时删除（不引入新依赖，client 只用于启动恢复的删除任务）。

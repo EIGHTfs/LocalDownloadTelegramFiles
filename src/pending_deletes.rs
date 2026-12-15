@@ -12,7 +12,6 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // 状态文件名：固定在配置目录下，真实文件由 .gitignore 排除，不入库。
-const PENDING_DELETES_FILE_NAME: &str = "pending_deletes.json";
 
 // 单条待删记录：chat_id + message_id 唯一定位一条 Telegram 消息，delete_at 为到期 unix 秒。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,7 +33,7 @@ impl PendingDeleteStore {
     // 用显式配置目录构造 store，测试用它隔离临时路径。
     pub fn new(config_dir: &Path) -> Self {
         Self {
-            path: config_dir.join(PENDING_DELETES_FILE_NAME),
+            path: crate::storage::state_path_for(config_dir),
             entries: Mutex::new(Vec::new()),
         }
     }
@@ -43,10 +42,10 @@ impl PendingDeleteStore {
     // 需求意图：部署环境可能把配置放在别的目录，用环境变量避免代码写死路径；
     //           OnceLock 保证整个进程只有一个实例，所有调用点共享同一份 Mutex。
     pub fn new_default() -> Self {
-        let config_dir = std::env::var("PENDING_DELETES_CONFIG_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("./config"));
-        Self::new(&config_dir)
+        Self {
+            path: crate::storage::global_state_path(),
+            entries: Mutex::new(Vec::new()),
+        }
     }
 
     // 全局共享 store：send_ephemeral_status 与 main 的启动恢复共用。
@@ -108,23 +107,12 @@ pub fn now_unix_secs() -> i64 {
 // 读取 JSON 数组，跳过坏项并过滤已过期条目（delete_at <= now）。
 // 需求意图：单条坏记录不应让整个清单失效，跳过即可；过期条目恢复时已无意义。
 fn read_pending_deletes(path: &Path) -> Result<Vec<PendingDelete>> {
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => {
-            tracing::warn!(error = %err, ?path, "读取待删清单失败，按空表处理");
-            return Ok(Vec::new());
-        }
-    };
-    let parsed: serde_json::Value = match serde_json::from_str(&content) {
-        Ok(value) => value,
-        Err(err) => {
-            tracing::warn!(error = %err, ?path, "待删清单不是合法 JSON，按空表处理");
-            return Ok(Vec::new());
-        }
+    let Some(parsed) =
+        crate::storage::load_section::<serde_json::Value>(path, crate::storage::SECTION_PENDING_DELETES)
+    else {
+        return Ok(Vec::new());
     };
     let Some(array) = parsed.as_array() else {
-        tracing::warn!(?path, "待删清单顶层不是数组，按空表处理");
         return Ok(Vec::new());
     };
     let now = now_unix_secs();
@@ -146,9 +134,7 @@ fn write_pending_deletes_atomic(path: &Path, entries: &[PendingDelete]) -> Resul
         fs::create_dir_all(parent)
             .with_context(|| format!("无法创建待删清单配置目录 {:?}", parent))?;
     }
-    let content =
-        serde_json::to_string_pretty(entries).context("序列化待删清单失败")?;
-    crate::storage::write_text_atomic(path, &content)
+    crate::storage::save_section(path, crate::storage::SECTION_PENDING_DELETES, entries)
         .with_context(|| format!("原子替换待删清单文件失败: {:?}", path))?;
     Ok(())
 }

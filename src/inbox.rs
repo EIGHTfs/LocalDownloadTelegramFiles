@@ -31,24 +31,25 @@ pub struct UpdateInbox {
 impl UpdateInbox {
     // 从下载目录加载收件箱（文件不存在 = 全新状态，offset=0）。
     pub fn load(download_dir: &Path) -> Self {
-        let path = download_dir.join(".inbox.json");
+        // 收件箱状态存统一 state.json 的 inbox 分节（不再是单独的 .inbox.json）。
+        let path = crate::storage::state_path_for(download_dir);
         let mut state = InboxState::default();
-        if let Ok(text) = fs::read_to_string(&path) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
-                state.offset = parsed.get("offset").and_then(Value::as_i64).unwrap_or(0);
-                state.pending = parsed
-                    .get("pending")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                if let Some(seen) = parsed.get("seen").and_then(Value::as_array) {
-                    for id in seen {
-                        if let Some(n) = id.as_i64() {
-                            state.seen.insert(n);
-                        }
+        if let Some(parsed) =
+            crate::storage::load_section::<Value>(&path, crate::storage::SECTION_INBOX)
+        {
+            state.offset = parsed.get("offset").and_then(Value::as_i64).unwrap_or(0);
+            state.pending = parsed
+                .get("pending")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(seen) = parsed.get("seen").and_then(Value::as_array) {
+                for id in seen {
+                    if let Some(n) = id.as_i64() {
+                        state.seen.insert(n);
                     }
-                    trim_seen(&mut state);
                 }
+                trim_seen(&mut state);
             }
         }
         Self {
@@ -181,7 +182,7 @@ fn flush_locked(path: &Path, state: &InboxState) -> bool {
         "pending": state.pending,
         "seen": sorted_seen,
     });
-    crate::storage::write_json_atomic(path, &body).is_ok()
+    crate::storage::save_section(path, crate::storage::SECTION_INBOX, &body).is_ok()
 }
 
 #[cfg(test)]
@@ -243,15 +244,15 @@ mod tests {
             next = end;
         }
         // 落盘的 seen 数组应被裁剪到窗口大小，且升序排序。
-        let text = fs::read_to_string(dir.join(".inbox.json")).unwrap();
+        let text = fs::read_to_string(crate::storage::state_path_for(&dir)).unwrap();
         let parsed: Value = serde_json::from_str(&text).unwrap();
-        let seen = parsed["seen"].as_array().unwrap();
+        let seen = parsed["inbox"]["seen"].as_array().unwrap();
         assert_eq!(seen.len(), SEEN_WINDOW);
         let ids: Vec<i64> = seen.iter().map(|v| v.as_i64().unwrap()).collect();
         assert!(ids.windows(2).all(|w| w[0] < w[1]), "seen 应按升序排列");
         assert_eq!(*ids.last().unwrap(), total);
         // offset = max_seen + 1 仍成立。
-        assert_eq!(parsed["offset"].as_i64().unwrap(), total + 1);
+        assert_eq!(parsed["inbox"]["offset"].as_i64().unwrap(), total + 1);
         fs::remove_dir_all(dir).unwrap();
     }
 
