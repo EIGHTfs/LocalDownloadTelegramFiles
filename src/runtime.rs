@@ -394,8 +394,9 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
     if resume {
         tracing::debug!("检测到中断残留，续传");
     }
-    // 新任务：先回执"已添加下载"，完成后 tasks.rs 会再回执"已完成/失败"。
-    spawn_status_reply(state, chat_id, message_id, format!("📥 已添加下载: {}", meta.name), StatusReplyKind::Added);
+    // 收到并占用任务：回执"已读取消息"（仅表示收到该消息，不代表已进入下载）；
+    // 真正的"已添加下载"由 tasks.rs 的 spawn_task 在任务启动时回执。
+    spawn_status_reply(state, chat_id, message_id, format!("📥 已读取消息: {}", meta.name), StatusReplyKind::Added);
     tasks::spawn_task(
         state.client.clone(),
         state.config.clone(),

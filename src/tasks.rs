@@ -32,6 +32,29 @@ pub fn spawn_task(
     tokio::spawn(
         async move {
             tracing::info!(save_path = %save_path.display(), "下载任务开始");
+            // 真正的"已添加下载"回执：任务已启动进入下载流程（此前的"已读取消息"只代表收到）。
+            // spawn 发送，不阻塞下载开始（同一 chat 有节流，等待发送会拖慢任务启动）。
+            if let Some(chat_id) = chat_id {
+                let added_client = client.clone();
+                let added_base = config.base.clone();
+                let added_name = task.name.clone();
+                let added_message_id = task.message_id;
+                tokio::spawn(async move {
+                    let added = format!("📥 已添加下载: {}", added_name);
+                    if let Err(err) = api::send_ephemeral_status(
+                        &added_client,
+                        &added_base,
+                        chat_id,
+                        Some(added_message_id),
+                        &added,
+                        StatusReplyKind::Added,
+                    )
+                    .await
+                    {
+                        tracing::warn!(error = %err, "发送已添加下载状态回复失败");
+                    }
+                });
+            }
             let downloaded = process_task(&client, &config, &health, &coordinator, &task, &save_path, resume).await;
             // 下载成功后按配置删消息；失败时保留消息供用户重试。
             if let Some(chat_id) = chat_id {
