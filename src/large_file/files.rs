@@ -68,11 +68,11 @@ pub(super) fn should_restart_part(part_size: u64, new_expected: Option<u64>, las
     matches!((last_expected, new_expected), (Some(old), Some(new)) if old != new)
 }
 
-// 大小分流判定：已知超过 Bot API 上限（20MB）→ 跳过 Bot API 直接走解析站；
-// 小文件或大小未知 → 先走 Bot API（不占解析队列）。
-pub(super) fn skip_bot_api_for(known_size: Option<u64>) -> bool {
-    const BOT_API_FILE_LIMIT: u64 = 20 * 1024 * 1024;
-    known_size.map(|n| n > BOT_API_FILE_LIMIT).unwrap_or(false)
+// 大小分流判定：已知超过配置的 Bot API 上限（MB）→ 跳过 Bot API 直接走解析站；
+// 小文件或大小未知 → 先走 Bot API（不占解析队列）。上限由配置传入，官方云默认 20MB。
+pub(super) fn skip_bot_api_for(known_size: Option<u64>, limit_mb: u64) -> bool {
+    let limit_bytes = limit_mb.saturating_mul(1024 * 1024);
+    known_size.map(|n| n > limit_bytes).unwrap_or(false)
 }
 
 // 从 .part 大小判断断点；读不到元数据时按无断点处理，不能误判成可续传。

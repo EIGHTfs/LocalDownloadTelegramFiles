@@ -124,6 +124,7 @@ async fn process_task(
         &task.file_unique_id,
         task.message_id,
         task.size,
+        config.bot_api_max_download_mb,
         &chat_username,
         &config.resolver_sites,
         health,

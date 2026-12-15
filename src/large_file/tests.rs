@@ -331,10 +331,13 @@
     // ready 判定：只有 ready=true 才算就绪（响应不含直链，真实文件用原 download URL 重取）。
     #[test]
     fn size_split_routes_large_around_bot_api() {
-        assert!(!skip_bot_api_for(None));
-        assert!(!skip_bot_api_for(Some(1024)));
-        assert!(!skip_bot_api_for(Some(20 * 1024 * 1024)));
-        assert!(skip_bot_api_for(Some(20 * 1024 * 1024 + 1)));
+        assert!(!skip_bot_api_for(None, 20));
+        assert!(!skip_bot_api_for(Some(1024), 20));
+        assert!(!skip_bot_api_for(Some(20 * 1024 * 1024), 20));
+        assert!(skip_bot_api_for(Some(20 * 1024 * 1024 + 1), 20));
+        // 自建/兼容服务调高上限后，同样的文件不再跳过 Bot API。
+        assert!(!skip_bot_api_for(Some(234 * 1024 * 1024), 2000));
+        assert!(skip_bot_api_for(Some(234 * 1024 * 1024), 20));
     }
 
     #[test]

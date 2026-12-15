@@ -41,6 +41,7 @@ pub async fn download(
     unique_id: &str,
     message_id: i64,
     known_size: Option<u64>,
+    bot_api_limit_mb: u64,
     public_username: &str,
     resolver_sites: &[ResolverSite],
     health: &ResolverHealth,
@@ -53,7 +54,7 @@ pub async fn download(
     // 直接跳过 Bot API 走解析站——避免大文件白试一次 getFile 并堵在解析队列；
     // 小文件与未知大小仍先走 Bot API（小文件直接下完，不占解析队列）。
     // 需求：批量转发时小文件不再排队等大文件解析，大小由消息本身决定。
-    let skip_bot_api = skip_bot_api_for(known_size);
+    let skip_bot_api = skip_bot_api_for(known_size, bot_api_limit_mb);
     if skip_bot_api {
 
         tracing::info!(

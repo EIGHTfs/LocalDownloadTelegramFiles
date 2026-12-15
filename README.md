@@ -71,6 +71,9 @@ bash build.sh
 - 状态文件损坏时扫残留 `.part` 告警（推不出 message_id，无法自动换站，需人工处理）
 - 锁目录在 `downloads/` 内（已 gitignore）
 - 下载并发在 `.env` 配：`CURL_DOWNLOAD_CONCURRENCY`（curl 直链，默认 8）、`BOT_API_DOWNLOAD_CONCURRENCY`（Bot API 文件体，默认 2）
+- 分流阈值在 `.env` 配：`BOT_API_MAX_DOWNLOAD_MB`（超过此值跳过 Bot API 走解析站，默认 20，官方云上限）；
+  自建/兼容 Bot API 服务可调高（如 2000）以接住大文件
+- `TELEGRAM_API_BASE` 可指向自建或兼容 Bot API 服务；getFile 返回完整 file_path（如 MTProto 兼容服务）时会自动适配，无需额外拼 `/file/bot...`
 
 ## 单元测试
 

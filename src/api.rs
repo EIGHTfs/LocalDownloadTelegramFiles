@@ -355,9 +355,28 @@ pub async fn get_updates(
 }
 
 // 从 base（形如 <root>/bot<token>）拆出 API 根和 token。
-// 思路：token 里不含 "/bot"，rsplit_once 一次即可拆开。
+// 注意：bot token 本身常含 "/bot" 之后又带 "bot" 字样，用 rsplit_once 会拆在 token 内部，
+// 导致 api_root 多出 /bot<token> 一段、file_url 拼错；用 find 取第一个 /bot 才是真正的分隔符。
 fn split_base(base: &str) -> (&str, &str) {
-    base.rsplit_once("/bot").unwrap_or((base, ""))
+    match base.find("/bot") {
+        Some(index) => (&base[..index], &base[index + 4..]),
+        None => (base, ""),
+    }
+}
+
+// 由 getFile 返回的 file_path 构造文件下载 URL（纯函数，便于测试）。
+// 兼容三种形态：绝对 URL 直接用；v1/<id>:<hash>/... 完整路径拼到服务根域名；
+// 其余相对路径按官方形态拼 <root>/file/bot<token>/<path>。
+fn build_file_url(api_root: &str, token: &str, file_path: &str) -> String {
+    let file_path = file_path.trim_start_matches('/');
+    if file_path.starts_with("http://") || file_path.starts_with("https://") {
+        return file_path.to_string();
+    }
+    if file_path.starts_with("v1/") {
+        let host = api_root.split("/v1/").next().unwrap_or(api_root);
+        return format!("{}/{}", host.trim_end_matches('/'), file_path);
+    }
+    format!("{}/file/bot{}/{}", api_root.trim_end_matches('/'), token, file_path)
 }
 
 // 下载单个文件：先 getFile 换 file_path，再从 file 端点取二进制落盘。
@@ -399,12 +418,11 @@ pub async fn download_file(
         .context("getFile 响应缺少 file_path")?;
 
     let (api_root, token) = split_base(base);
-    let file_url = format!(
-        "{}/file/bot{}/{}",
-        api_root,
-        token,
-        file_path.trim_start_matches('/')
-    );
+    // file_path 兼容两种形态：
+    //  - 官方云/本地 botapi：相对路径（如 documents/file_x），需拼 <root>/file/bot<token>/<path>；
+    //  - MTProto 兼容服务（实测）：返回已含 v1/<id>:<hash>/file/bot<token>/... 的完整路径，
+    //    直接拼到服务域名后即可，再拼一层会 404。
+    let file_url = build_file_url(api_root, token, file_path);
     // 并发闸门：限制同时进行的文件体下载数，超出则排队（记录排队等待时间）。
     let queue_started = std::time::Instant::now();
     let _permit = bot_api_download_gate()
@@ -511,6 +529,29 @@ pub async fn delete_message(
 
 #[cfg(test)]
 mod throttle_tests {
+    #[test]
+    fn builds_three_file_url_forms() {
+        // 官方云：相对路径 → <root>/file/bot<token>/<path>
+        assert_eq!(
+            build_file_url("https://api.telegram.org", "123:abc", "documents/a.pdf"),
+            "https://api.telegram.org/file/bot123:abc/documents/a.pdf"
+        );
+        // MTProto 兼容服务：file_path 是 v1/... 完整路径 → 拼到服务根域名，不重复拼 /file/bot
+        assert_eq!(
+            build_file_url(
+                "https://mtproto.example.com/v1/2040:hash",
+                "123:abc",
+                "v1/2040:hash/file/bot123:abc/FILE_ID"
+            ),
+            "https://mtproto.example.com/v1/2040:hash/file/bot123:abc/FILE_ID"
+        );
+        // 绝对 URL 直接用
+        assert_eq!(
+            build_file_url("https://api.telegram.org", "123:abc", "https://cdn.example.com/x"),
+            "https://cdn.example.com/x"
+        );
+    }
+
     use super::*;
 
     #[test]

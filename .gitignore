@@ -1,7 +1,6 @@
 # Rust 构建产物
 /target
 /logs
-/子代理职责映射.md
 /local-download-telegram-files.pid
 /bot.pid
 
@@ -38,3 +37,4 @@ config/config/
 config/.trash/
 node_modules/
 node_modules.orig/
+

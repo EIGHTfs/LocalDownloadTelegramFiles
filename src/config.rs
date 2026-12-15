@@ -33,6 +33,9 @@ pub struct Config {
     pub bot_api_download_concurrency: usize,
     // curl 直链下载并发上限（环境变量 CURL_DOWNLOAD_CONCURRENCY，默认 8）。
     pub curl_download_concurrency: usize,
+    // Bot API 单文件下载上限（MB）：超过就跳过 Bot API 走解析站。
+    // 官方云默认 20MB；自建/兼容服务（如本地 botapi、MTProto 代理）可调到 1900~2000。
+    pub bot_api_max_download_mb: u64,
     // 解析站列表：来自 config/resolvers.json 的结构化配置，按优先级降序使用。
     // 需求：站点地址、协议与冷却间隔完全由配置决定，代码不再写死任何具体域名；
     //       优先级大者优先，相等则运行时按配置顺序轮转；空列表 = 不启用自动解析。
@@ -95,6 +98,12 @@ impl Config {
             .ok()
             .filter(|value| *value > 0)
             .unwrap_or(8);
+        let bot_api_max_download_mb = env_or("BOT_API_MAX_DOWNLOAD_MB", "20")
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value > 0)
+            .unwrap_or(20);
         let resolver_sites = load_resolver_sites(None);
 
         fs::create_dir_all(&download_dir)
@@ -116,6 +125,7 @@ impl Config {
             dir_template,
             bot_api_download_concurrency,
             curl_download_concurrency,
+            bot_api_max_download_mb,
             resolver_sites,
         })
     }
