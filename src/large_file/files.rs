@@ -76,7 +76,7 @@ pub(super) fn skip_bot_api_for(known_size: Option<u64>, limit_mb: u64) -> bool {
 }
 
 // 从 .part 大小判断断点；读不到元数据时按无断点处理，不能误判成可续传。
-pub(super) fn part_file_size(part_path: &Path) -> Option<u64> {
+pub(crate) fn part_file_size(part_path: &Path) -> Option<u64> {
     std::fs::metadata(part_path).ok().map(|meta| meta.len())
 }
 
@@ -129,12 +129,12 @@ pub(super) fn write_direct_url_file(download_dir: &Path, unique_id: &str, direct
     }
 }
 
-pub(super) fn part_path_for(save_path: &Path) -> PathBuf {
+pub(crate) fn part_path_for(save_path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.part", save_path.to_string_lossy()))
 }
 
 // 校验并提交下载结果：0 字节视为失败，.part 保留供下次续传；成功才 rename。
-pub(super) fn finish_download(part_path: &Path, save_path: &Path, expected_size: Option<u64>) -> AnyResult<usize> {
+pub(crate) fn finish_download(part_path: &Path, save_path: &Path, expected_size: Option<u64>) -> AnyResult<usize> {
     let size = part_file_size(part_path)
         .with_context(|| format!("读取下载文件失败: {:?}", part_path))?;
     if size == 0 {
@@ -175,6 +175,6 @@ pub(super) fn finish_download(part_path: &Path, save_path: &Path, expected_size:
 }
 
 // 独立测试可调用的 .part 大小查询（与状态表快照字节数口径一致）。
-pub(super) fn part_file_size_for_path(save_path: &Path) -> Option<u64> {
+pub(crate) fn part_file_size_for_path(save_path: &Path) -> Option<u64> {
     part_file_size(&part_path_for(save_path))
 }

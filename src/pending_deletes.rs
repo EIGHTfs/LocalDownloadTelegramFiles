@@ -85,7 +85,27 @@ impl PendingDeleteStore {
         write_pending_deletes_atomic(&self.path, &guard)
     }
 
-    // 移除一条待删记录并立即原子落盘；不存在时是无操作。
+    // 把一条待删记录改期到 now+delay_secs 并原子落盘（复用 add 的同键覆盖语义）。
+    // 需求意图：删除因网络瞬断失败时保留记录并给出下次重试窗口；
+    //           改期后 delete_at 在未来，load() 不会把它当过期条目过滤掉。
+    pub fn reschedule(&self, chat_id: i64, message_id: i64, delay_secs: i64) -> Result<()> {
+        let exists = self
+            .entries
+            .lock()
+            .expect("pending delete store mutex poisoned")
+            .iter()
+            .any(|entry| entry.chat_id == chat_id && entry.message_id == message_id);
+        if !exists {
+            return Ok(());
+        }
+        self.add(PendingDelete {
+            chat_id,
+            message_id,
+            delete_at: now_unix_secs() + delay_secs,
+        })
+    }
+
+
     // 需求意图：删除成功与"消息已不存在"都必须移除，避免重启恢复时反复尝试同一条消息。
     pub fn remove(&self, chat_id: i64, message_id: i64) -> Result<()> {
         let mut guard = self.entries.lock().expect("pending delete store mutex poisoned");
@@ -137,4 +157,43 @@ fn write_pending_deletes_atomic(path: &Path, entries: &[PendingDelete]) -> Resul
     crate::storage::save_section(path, crate::storage::SECTION_PENDING_DELETES, entries)
         .with_context(|| format!("原子替换待删清单文件失败: {:?}", path))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store(tag: &str) -> (PendingDeleteStore, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tg-pdel-{}-{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = crate::storage::state_path_for(&dir);
+        (PendingDeleteStore::new(&dir), path)
+    }
+
+    #[test]
+    fn reschedule_keeps_entry_in_future_window() {
+        let (store, path) = temp_store("resched");
+        let now = now_unix_secs();
+        // 已过期记录：load 会过滤，先用 add 写入一个未来值再 reschedule 到未来。
+        store.add(PendingDelete { chat_id: -100, message_id: 7, delete_at: now + 10 }).unwrap();
+        store.reschedule(-100, 7, 60).unwrap();
+        let entries = store.load().unwrap();
+        assert_eq!(entries.len(), 1, "改期后记录必须保留");
+        assert_eq!(entries[0].chat_id, -100);
+        assert_eq!(entries[0].message_id, 7);
+        assert!(entries[0].delete_at > now, "改期后 delete_at 必须在未来，不能被 load 过滤");
+        // 确认磁盘上也保留（重启恢复能捞到）
+        let raw = fs::read_to_string(&path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["pending_deletes"].as_array().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn reschedule_missing_entry_is_noop() {
+        let (store, _path) = temp_store("noop");
+        store.reschedule(-100, 999, 60).unwrap();
+        assert!(store.load().unwrap().is_empty());
+    }
 }

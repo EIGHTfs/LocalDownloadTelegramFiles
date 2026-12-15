@@ -241,6 +241,9 @@ pub fn spawn_retry_ticker(state: &AppState) {
 pub async fn run_loop(state: AppState) {
     // 启动重放：上次进程落盘但没处理完的 update（崩溃/被杀场景）。
     replay_pending(&state);
+    // getUpdates 失败日志去重：网络持续不通时只记首次失败，恢复时记一次成功，
+    // 避免长断网期间每秒一条 WARN 把日志撑爆（完整 logs/ 目录仍逐条记录其它事件）。
+    let mut poll_failed_logged = false;
     loop {
         let updates = match api::get_updates(
             &state.client,
@@ -250,9 +253,18 @@ pub async fn run_loop(state: AppState) {
         )
         .await
         {
-            Ok(value) => value,
+            Ok(value) => {
+                if poll_failed_logged {
+                    tracing::info!("拉取更新已恢复");
+                    poll_failed_logged = false;
+                }
+                value
+            }
             Err(err) => {
-                tracing::warn!(error = %format!("{:#}", err), "拉取更新失败，3 秒后重试");
+                if !poll_failed_logged {
+                    tracing::warn!(error = %format!("{:#}", err), "拉取更新失败，3 秒后重试（后续连续失败不再重复记录，恢复时记一次）");
+                    poll_failed_logged = true;
+                }
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 continue;
             }

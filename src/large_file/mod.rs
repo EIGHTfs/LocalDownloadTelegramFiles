@@ -20,6 +20,9 @@ mod tests;
 pub use download::{download, DownloadOutcome};
 pub use health::ResolverHealth;
 
+// Bot API 下载通道复用同一套 .part 命名与提交校验/原子 rename 流程。
+pub(crate) use files::{finish_download, part_file_size, part_path_for};
+
 // 启动时按配置初始化下载并发闸门。
 pub fn init_download_concurrency(concurrency: usize) {
     curl::init_curl_download_gate(concurrency);

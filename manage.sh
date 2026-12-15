@@ -52,6 +52,8 @@ start_bot() {
         return 1
     fi
     # setsid 让 bot 成为新进程组 leader，pgid = 其 pid。
+    # bot.log 每次启动清空（只保留本次运行的日志）；完整历史在 logs/ 目录由程序自身轮转记录。
+    : > "$LOG"
     setsid "$BIN" >> "$LOG" 2>&1 < /dev/null &
     local pid=$!
     echo "$pid" > "$PID_FILE"
