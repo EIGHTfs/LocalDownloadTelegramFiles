@@ -325,9 +325,13 @@ pub async fn download_file(
     file_id: &str,
     save_path: &std::path::Path,
 ) -> Result<usize> {
+    // getFile 只是取元数据（小 JSON），单独用短超时；与文件体下载的超时分开，
+    // 这样日志/失败原因能区分"元数据慢"与"下载慢"。
     let url = format!("{}/getFile", base);
+    let metadata_started = std::time::Instant::now();
     let response = client
         .post(&url)
+        .timeout(std::time::Duration::from_secs(30))
         .json(&json!({ "file_id": file_id }))
         .send()
         .await
@@ -337,6 +341,11 @@ pub async fn download_file(
     if parsed.get("ok") != Some(&Value::Bool(true)) {
         return Err(anyhow!("getFile 返回错误: {}", body));
     }
+    tracing::info!(
+        file_id = %file_id,
+        elapsed_ms = metadata_started.elapsed().as_millis() as u64,
+        "getFile 元数据完成"
+    );
     let file_path = parsed
         .get("result")
         .and_then(|r| r.get("file_path"))
@@ -350,7 +359,8 @@ pub async fn download_file(
         token,
         file_path.trim_start_matches('/')
     );
-    // 文件下载单独放宽超时：全局 40s 对多任务并发/代理带宽紧张时不够（实测小文件也会超时）。
+    // 文件体下载单独放宽超时：全局 40s 对多任务并发/代理带宽紧张时不够（实测小文件也会超时）。
+    let body_started = std::time::Instant::now();
     let bytes = client
         .get(&file_url)
         .timeout(std::time::Duration::from_secs(900))
@@ -360,6 +370,12 @@ pub async fn download_file(
         .bytes()
         .await
         .context("读取文件字节失败")?;
+    tracing::info!(
+        file_id = %file_id,
+        bytes = bytes.len(),
+        elapsed_ms = body_started.elapsed().as_millis() as u64,
+        "文件体下载完成"
+    );
     std::fs::write(save_path, &bytes)
         .with_context(|| format!("写入文件失败: {:?}", save_path))?;
     Ok(bytes.len())
