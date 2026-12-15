@@ -17,8 +17,9 @@ const CURL_MAX_TIME_SECS: u64 = 1800;
 // 低速保护：连续 60 秒平均速度低于 10 KiB/s 就判死（curl 28），避免死连接挂到总超时。
 const CURL_SPEED_LIMIT_BYTES_PER_SEC: u64 = 10 * 1024;
 const CURL_SPEED_TIME_SECS: u64 = 60;
-// curl 下载全局并发上限：带宽固定，多个大文件同时下只会互相拖慢；与 Bot API 通道分开计数，超出排队。
-const CURL_MAX_CONCURRENT_DOWNLOADS: usize = 2;
+// curl 下载全局并发上限：解析站直连单连接很慢（实测 10~20KB/s），靠并发把总吞吐拉起来；
+// 站点并发过高会返回 429 "too many concurrent downloads"，该失败由错误工厂分类后换站重试。
+const CURL_MAX_CONCURRENT_DOWNLOADS: usize = 8;
 static CURL_DOWNLOAD_GATE: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(CURL_MAX_CONCURRENT_DOWNLOADS);
 // --write-out 元数据前缀：body 用 -o 落盘，stdout 只有这一行结构化状态。
