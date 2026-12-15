@@ -21,7 +21,7 @@ pub fn spawn_task(
     task: dedup::PendingTask,
     save_path: PathBuf,
     resume: bool,
-    chat_id: Option<i64>,
+    chat_id: i64,
 ) {
     let span = tracing::info_span!(
         "download_task",
@@ -35,58 +35,54 @@ pub fn spawn_task(
             tracing::info!(save_path = %save_path.display(), "下载任务开始");
             // 真正的"已添加下载"回执：任务已启动进入下载流程（此前的"已读取消息"只代表收到）。
             // spawn 发送，不阻塞下载开始（同一 chat 有节流，等待发送会拖慢任务启动）。
-            if let Some(chat_id) = chat_id {
-                let added_client = client.clone();
-                let added_base = config.base.clone();
-                let added_name = task.name.clone();
-                let added_message_id = task.message_id;
-                tokio::spawn(async move {
-                    let added = format!("📥 已添加下载: {}", added_name);
-                    if let Err(err) = api::send_ephemeral_status(
-                        &added_client,
-                        &added_base,
-                        chat_id,
-                        Some(added_message_id),
-                        &added,
-                        StatusReplyKind::Added,
-                    )
-                    .await
-                    {
-                        tracing::warn!(error = %err, "发送已添加下载状态回复失败");
-                    }
-                });
-            }
+            let added_client = client.clone();
+            let added_base = config.base.clone();
+            let added_name = task.name.clone();
+            let added_message_id = task.message_id;
+            tokio::spawn(async move {
+                let added = format!("📥 已添加下载: {}", added_name);
+                if let Err(err) = api::send_ephemeral_status(
+                    &added_client,
+                    &added_base,
+                    chat_id,
+                    Some(added_message_id),
+                    &added,
+                    StatusReplyKind::Added,
+                )
+                .await
+                {
+                    tracing::warn!(error = %err, "发送已添加下载状态回复失败");
+                }
+            });
             let downloaded = process_task(&client, &resolver_client, &config, &health, &coordinator, &task, &save_path, resume).await;
             // 下载成功后按配置删消息；失败时保留消息供用户重试。
-            if let Some(chat_id) = chat_id {
-                // 状态回复：按结果类型给 kind（失败类可配置为 0 秒=不发送），文案保持脱敏不变。
-                let kind = if downloaded {
-                    StatusReplyKind::Completed
-                } else {
-                    StatusReplyKind::Failed
-                };
-                let reply = if downloaded {
-                    format!("已完成下载: {}", task.name)
-                } else {
-                    format!("下载失败，消息已保留待重试: {}", task.name)
-                };
-                if let Err(err) = api::send_ephemeral_status(&client, &config.base, chat_id, Some(task.message_id), &reply, kind).await {
-                    tracing::warn!(error = %err, "发送下载状态回复失败");
-                }
-                // delete_after 是总开关（DELETE_AFTER_DOWNLOAD），总开关开时再按结果类型查策略。
-                // 需求意图：以后改"失败也删"只改配置不改代码；skipped_duplicate 不进本分支。
-                let delete_allowed = if downloaded {
-                    MessagePolicy::global().delete_original(StatusReplyKind::Completed)
-                } else {
-                    MessagePolicy::global().delete_original(StatusReplyKind::Failed)
-                };
-                if config.delete_after && delete_allowed && coordinator.is_done(&task.file_unique_id) {
-                    // 走持久化待删队列：先登记→删除→重启后 recover 补删（此前直接 await，重启会丢）。
-                    api::delete_message_durably(&client, &config.base, chat_id, task.message_id);
-                    tracing::info!(message_id = task.message_id, "已登记删除原消息（持久化队列）");
-                } else {
-                    tracing::debug!("保留消息（下载失败、策略不允许删除或配置为不删除）");
-                }
+            // 状态回复：按结果类型给 kind（失败类可配置为 0 秒=不发送），文案保持脱敏不变。
+            let kind = if downloaded {
+                StatusReplyKind::Completed
+            } else {
+                StatusReplyKind::Failed
+            };
+            let reply = if downloaded {
+                format!("已完成下载: {}", task.name)
+            } else {
+                format!("下载失败，消息已保留待重试: {}", task.name)
+            };
+            if let Err(err) = api::send_ephemeral_status(&client, &config.base, chat_id, Some(task.message_id), &reply, kind).await {
+                tracing::warn!(error = %err, "发送下载状态回复失败");
+            }
+            // delete_after 是总开关（DELETE_AFTER_DOWNLOAD），总开关开时再按结果类型查策略。
+            // 需求意图：以后改"失败也删"只改配置不改代码；skipped_duplicate 不进本分支。
+            let delete_allowed = if downloaded {
+                MessagePolicy::global().delete_original(StatusReplyKind::Completed)
+            } else {
+                MessagePolicy::global().delete_original(StatusReplyKind::Failed)
+            };
+            if config.delete_after && delete_allowed && coordinator.is_done(&task.file_unique_id) {
+                // 走持久化待删队列：先登记→删除→重启后 recover 补删（此前直接 await，重启会丢）。
+                api::delete_message_durably(&client, &config.base, chat_id, task.message_id);
+                tracing::info!(message_id = task.message_id, "已登记删除原消息（持久化队列）");
+            } else {
+                tracing::debug!("保留消息（下载失败、策略不允许删除或配置为不删除）");
             }
         }
         .instrument(span),
@@ -105,6 +101,21 @@ async fn process_task(
     save_path: &std::path::Path,
     resume: bool,
 ) -> bool {
+    // 群名自动获取：任务里没带 username（如旧状态记录）时按 chat_id 用 getChat 查一次。
+    let chat_username = match task.chat_username.clone() {
+        Some(name) => name,
+        None => match api::get_chat_username(client, &config.base, task.chat_id).await {
+            Ok(Some(name)) => name,
+            Ok(None) => {
+                tracing::warn!(chat_id = task.chat_id, "群没有公开 username，无法拼 t.me 链接");
+                String::new()
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "getChat 取群 username 失败");
+                String::new()
+            }
+        },
+    };
     let outcome = match large_file::download(
         client,
         resolver_client,
@@ -113,7 +124,7 @@ async fn process_task(
         &task.file_unique_id,
         task.message_id,
         task.size,
-        &config.public_group_username,
+        &chat_username,
         &config.resolver_sites,
         health,
         coordinator,
@@ -127,14 +138,8 @@ async fn process_task(
         Err(err) => {
             tracing::error!(error = %err, "下载流程异常");
             large_file::DownloadOutcome::NeedsManual {
-                url: if config.public_group_username.is_empty() {
-                    None
-                } else {
-                    Some(format!(
-                        "https://t.me/{}/{}",
-                        config.public_group_username, task.message_id
-                    ))
-                },
+                url: (!chat_username.is_empty())
+                    .then(|| format!("https://t.me/{}/{}", chat_username, task.message_id)),
                 reason: err.to_string(),
             }
         }

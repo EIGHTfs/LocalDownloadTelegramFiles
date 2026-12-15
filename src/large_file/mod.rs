@@ -19,3 +19,8 @@ mod tests;
 
 pub use download::{download, DownloadOutcome};
 pub use health::ResolverHealth;
+
+// 启动时按配置初始化下载并发闸门。
+pub fn init_download_concurrency(concurrency: usize) {
+    curl::init_curl_download_gate(concurrency);
+}

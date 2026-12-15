@@ -29,9 +29,10 @@ pub struct Config {
     // 子目录名模板，占位符 {name}=群标题 {id}=群数字 id。
     // Telegram 官方文档 forward_origin.sender_chat 提供原始群信息；用模板让用户自定义目录格式。
     pub dir_template: String,
-    // 公开群的 username（不含 @）。群设为公开并设用户名后，
-    // 大文件（>20MB，Bot API 下不了）可拼 t.me/<username>/<message_id> 链接交给网页下载器手动拉取。
-    pub public_group_username: String,
+    // Bot API 文件体下载并发上限（环境变量 BOT_API_DOWNLOAD_CONCURRENCY，默认 2）。
+    pub bot_api_download_concurrency: usize,
+    // curl 直链下载并发上限（环境变量 CURL_DOWNLOAD_CONCURRENCY，默认 8）。
+    pub curl_download_concurrency: usize,
     // 解析站列表：来自 config/resolvers.json 的结构化配置，按优先级降序使用。
     // 需求：站点地址、协议与冷却间隔完全由配置决定，代码不再写死任何具体域名；
     //       优先级大者优先，相等则运行时按配置顺序轮转；空列表 = 不启用自动解析。
@@ -82,15 +83,18 @@ impl Config {
 
         let group_by_source = env_or("GROUP_BY_SOURCE", "true").eq_ignore_ascii_case("true");
         let dir_template = env_or("SOURCE_DIR_TEMPLATE", "{name}-{id}");
-        // 公开群 username：用于给大文件生成可手动下载的 t.me 链接；留空则不打印链接。
-        // 需求：Bot API 下载上限 20MB，大文件需靠公开消息链接 + 网页下载器手动拉取。
-        // 思路：username 来自用户在 Telegram 群设置里设的公开链接名，这里只做配置读取与简单清洗。
-        let public_group_username = env_or("PUBLIC_GROUP_USERNAME", "")
+        let bot_api_download_concurrency = env_or("BOT_API_DOWNLOAD_CONCURRENCY", "2")
             .trim()
-            .trim_start_matches('@')
-            .trim_start_matches("https://t.me/")
-            .trim_start_matches("t.me/")
-            .to_string();
+            .parse::<usize>()
+            .ok()
+            .filter(|value| *value > 0)
+            .unwrap_or(2);
+        let curl_download_concurrency = env_or("CURL_DOWNLOAD_CONCURRENCY", "8")
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|value| *value > 0)
+            .unwrap_or(8);
         let resolver_sites = load_resolver_sites(None);
 
         fs::create_dir_all(&download_dir)
@@ -110,7 +114,8 @@ impl Config {
             allowed_chats,
             group_by_source,
             dir_template,
-            public_group_username,
+            bot_api_download_concurrency,
+            curl_download_concurrency,
             resolver_sites,
         })
     }

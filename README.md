@@ -4,7 +4,7 @@
 
 - 免 Telegram API ID：走 Bot API，只需 @BotFather 发的 bot token
 - 平台无关：网络请求用 Rust（reqwest + rustls，无 openssl/C 库依赖）；文件下载调用系统 `curl` 可执行文件（需在 PATH 中），可在 NAS / 电脑 / Termux 构建
-- 自动去重与并发锁：以 Telegram 的 `file_unique_id` 为指纹，状态存 `downloads/.seen.json`；
+- 自动去重与并发锁：以 Telegram 的 `file_unique_id` 为指纹，状态存 `downloads/state.json`（tasks 分节）；
   同一文件重复转发只下一份；进程内 Mutex + 锁目录双重互斥，防止并发下同一个文件（含多个 bot 进程）；
   中断的半成品标记 `downloading`，下次用 curl `-C -` 续传而非重下
 - 白名单：只处理授权群，避免 bot 被拉进任意群就下载
@@ -58,7 +58,7 @@ bash build.sh
 
 ## 去重、并发锁与续传
 
-- `downloads/.seen.json` 是状态表：`{file_unique_id: "downloading"|"done"}`
+- `downloads/state.json` 的 `tasks` 分节是状态表：`{file_unique_id: "done"|{status:"downloading",...}}`
 - 下载前先占用锁（进程内 Mutex + `downloads/.locks/<uid>/` 锁目录）：
   - 已 `done` 或正在下载 → 跳过，不会重复下
   - 状态 `downloading` 但进程已崩（锁目录 pid 失效）→ 续传
@@ -69,7 +69,8 @@ bash build.sh
 - **重启自动恢复**：状态表里 `downloading` 任务含完整上下文（file_id/message_id/文件名/路径），
   bot 启动时自动重建任务续传，无需用户重新转发；两站都失败时优雅降级、保留消息待下次重试
 - 状态文件损坏时扫残留 `.part` 告警（推不出 message_id，无法自动换站，需人工处理）
-- 锁目录在 `downloads/` 内（已 gitignore）；状态文件旧格式（纯数组）自动兼容为 done
+- 锁目录在 `downloads/` 内（已 gitignore）
+- 下载并发在 `.env` 配：`CURL_DOWNLOAD_CONCURRENCY`（curl 直链，默认 8）、`BOT_API_DOWNLOAD_CONCURRENCY`（Bot API 文件体，默认 2）
 
 ## 单元测试
 
@@ -122,7 +123,7 @@ bash build.sh test
 官方云端 Bot API 下载上限约 20MB，超过的文件 bot 会下载失败。项目用一条**不需要 api_id**的路兜底：
 
 1. 群设为公开并设一个 username（群设置里的公开链接名）
-2. `.env` 填 `PUBLIC_GROUP_USERNAME=<群用户名>`
+2. 群名自动获取：从每条消息的 `chat.username` 读取（不按群写死配置，无需在 `.env` 里填群名）
 3. 转发大文件 → bot 下载失败时会打印：
    ```
    下载失败 (file=xxx.zip, message_id=29): Bad Request: file is too big
@@ -146,7 +147,7 @@ bash build.sh test
     各站配额/直链有效期不同，按站点实际说明填写；每站冷却间隔写在各自条目的
     `interval_ms`（默认 0 = 不冷却），调得太小可能触发站点限流。
 
-不填 `PUBLIC_GROUP_USERNAME` 时，大文件仅打印失败日志，不打印链接。
+私密群没有 username（`chat.username` 为空）→ 无法拼 t.me 链接，大文件只打印失败日志，自动解析站也不可用。
 
 ## 日志（0.2.0）
 
@@ -168,7 +169,7 @@ tail -f logs/*.jsonl | jq -C .
 
 ## 直链复用（0.2.1）
 
-解析成功的直链连过期时间存入 `downloads/.seen.json`。下次下载同一文件先查缓存，
+解析成功的直链连过期时间存入 `downloads/state.json`。下次下载同一文件先查缓存，
 未过期直接复用，**不重复消耗解析站额度**（免费站每日限额有限）。
 缓存命中/失效都记日志（cache=hit/miss），便于核对。
 
@@ -210,7 +211,7 @@ tail -f logs/*.jsonl | jq -C .
 - `/dedup off`：关闭自动去重（默认关）——重复时照旧发常驻"跳过重复"回复。
 - `/dedup status`：查询当前自动去重开关状态。
 
-自动去重默认关。待清理记录与开关状态存 `config/dedup.json`
+自动去重默认关。待清理记录与开关状态存 `downloads/state.json`（dedup 分节）
 （可用 `DEDUP_CONFIG_DIR` 改目录），进程重启后仍保留；文件损坏时按空态处理。
 注意：自动去重发的提示 TTL 由 `config/message_policy.json` 的
 `status_reply_ttl_secs.dedup_notice` 控制（默认 30 秒，0=不发）。
@@ -236,7 +237,7 @@ tail -f logs/*.jsonl | jq -C .
 - `src/api.rs`：Telegram Bot API 调用（getUpdates/getFile/download/delete/sendMessage）
 - `src/message.rs`：消息解析（文件提取、来源群识别、路径决策）
 - `src/dedup.rs`：下载状态机 + 进程内 Mutex + 跨进程锁目录（do not modify while another bot is running）
-- `src/dedup_store.rs`：/dedup 的 per-chat 自动开关与待清理记录（config/dedup.json）
+- `src/dedup_store.rs`：/dedup 的 per-chat 自动开关与待清理记录（downloads/state.json 的 dedup 分节）
 - `src/model.rs`：数据结构
 - `tool/`：代理与构建工具（mihomo、用户态 gcc 脚本，均不入库）
 - `downloads/`：下载落盘目录（自动生成，被忽略）

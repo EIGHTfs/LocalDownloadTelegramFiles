@@ -9,11 +9,20 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-// Bot API 文件体下载的并发上限：代理带宽固定，多个文件同时下会把单任务时间线性拉长、
-// 贴着超时线跑。用信号量限制并发（超出排队），并记录排队等待时间。
-const BOT_API_MAX_CONCURRENT_DOWNLOADS: usize = 2;
-static BOT_API_DOWNLOAD_GATE: tokio::sync::Semaphore =
-    tokio::sync::Semaphore::const_new(BOT_API_MAX_CONCURRENT_DOWNLOADS);
+// Bot API 文件体下载并发闸门：并发上限来自配置（启动时初始化，默认 2），超出排队并记录等待时间。
+const BOT_API_DOWNLOAD_CONCURRENCY_DEFAULT: usize = 2;
+static BOT_API_DOWNLOAD_GATE: std::sync::OnceLock<tokio::sync::Semaphore> =
+    std::sync::OnceLock::new();
+
+// 启动时按配置初始化并发闸门。
+pub fn init_bot_api_download_gate(concurrency: usize) {
+    let _ = BOT_API_DOWNLOAD_GATE.set(tokio::sync::Semaphore::new(concurrency.max(1)));
+}
+
+fn bot_api_download_gate() -> &'static tokio::sync::Semaphore {
+    BOT_API_DOWNLOAD_GATE
+        .get_or_init(|| tokio::sync::Semaphore::new(BOT_API_DOWNLOAD_CONCURRENCY_DEFAULT))
+}
 static ACTIVE_BOT_API_DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
 // 文件体流式读取的空闲超时：连续这么久没收到新字节就判死，避免死连接挂到总超时。
 const FILE_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -114,6 +123,23 @@ async fn telegram_post(
         TELEGRAM_MAX_ATTEMPTS,
         last_failure.unwrap_or_default()
     ))
+}
+
+// 取群的公开 username（getChat 的 result.username）；私密群没有 username → None。
+// 需求：群名自动获取——任务里没带 username 时（如旧状态记录）按 chat_id 查一次，不写死配置。
+pub async fn get_chat_username(
+    client: &reqwest::Client,
+    base: &str,
+    chat_id: i64,
+) -> Result<Option<String>> {
+    let url = format!("{}/getChat", base);
+    let parsed = telegram_post(client, &url, &json!({ "chat_id": chat_id }), "getChat", chat_id).await?;
+    Ok(parsed
+        .get("result")
+        .and_then(|result| result.get("username"))
+        .and_then(Value::as_str)
+        .map(|name| name.trim().trim_start_matches('@').to_string())
+        .filter(|name| !name.is_empty()))
 }
 
 // 统一入口：把"要删的一条消息"登记进持久化待删队列并立即安排删除。
@@ -381,7 +407,7 @@ pub async fn download_file(
     );
     // 并发闸门：限制同时进行的文件体下载数，超出则排队（记录排队等待时间）。
     let queue_started = std::time::Instant::now();
-    let _permit = BOT_API_DOWNLOAD_GATE
+    let _permit = bot_api_download_gate()
         .acquire()
         .await
         .map_err(|_| anyhow!("下载并发信号量已关闭"))?;

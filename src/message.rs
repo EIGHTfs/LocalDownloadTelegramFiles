@@ -84,6 +84,17 @@ fn clean_component(raw: &str) -> String {
 //   MessageOriginHiddenUser: "the sender of the message decided to hide their identity" —— 取不到来源群。
 // 需求：按"被转发的原始群"分类；转发者隐藏来源时无法取到，退回用当前中转群。
 // 思路：优先取 forward_origin 里的群/频道，取不到再用消息所在的当前 chat。返回 (标题, id)。
+// 当前消息所在群的公开 username（t.me/<username> 里的名字），没有则 None。
+// 需求：大文件要拼 t.me 公开链接交给解析站；群名必须从消息自动获取，不能按群写死配置。
+// 思路：取 message.chat.username（公开群/频道才有，私密群没有）；去掉可能带的前导 @。
+pub fn chat_username(message: &Value) -> Option<String> {
+    let username = message.get("chat")?.get("username")?.as_str()?.trim();
+    if username.is_empty() {
+        return None;
+    }
+    Some(username.trim_start_matches('@').to_string())
+}
+
 pub fn source_chat(message: &Value) -> (String, i64) {
     // 兜底：当前消息所在的群（中转群）。
     let fallback = message

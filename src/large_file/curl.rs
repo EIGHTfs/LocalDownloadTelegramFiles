@@ -17,11 +17,18 @@ const CURL_MAX_TIME_SECS: u64 = 1800;
 // 低速保护：连续 60 秒平均速度低于 10 KiB/s 就判死（curl 28），避免死连接挂到总超时。
 const CURL_SPEED_LIMIT_BYTES_PER_SEC: u64 = 10 * 1024;
 const CURL_SPEED_TIME_SECS: u64 = 60;
-// curl 下载全局并发上限：解析站直连单连接很慢（实测 10~20KB/s），靠并发把总吞吐拉起来；
-// 站点并发过高会返回 429 "too many concurrent downloads"，该失败由错误工厂分类后换站重试。
-const CURL_MAX_CONCURRENT_DOWNLOADS: usize = 8;
-static CURL_DOWNLOAD_GATE: tokio::sync::Semaphore =
-    tokio::sync::Semaphore::const_new(CURL_MAX_CONCURRENT_DOWNLOADS);
+// curl 下载并发闸门：并发上限来自配置（启动时初始化，默认 8），超出排队。
+const CURL_DOWNLOAD_CONCURRENCY_DEFAULT: usize = 8;
+static CURL_DOWNLOAD_GATE: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+
+pub(super) fn init_curl_download_gate(concurrency: usize) {
+    let _ = CURL_DOWNLOAD_GATE.set(tokio::sync::Semaphore::new(concurrency.max(1)));
+}
+
+fn curl_download_gate() -> &'static tokio::sync::Semaphore {
+    CURL_DOWNLOAD_GATE
+        .get_or_init(|| tokio::sync::Semaphore::new(CURL_DOWNLOAD_CONCURRENCY_DEFAULT))
+}
 // --write-out 元数据前缀：body 用 -o 落盘，stdout 只有这一行结构化状态。
 const CURL_META_PREFIX: &str = "__CURL_META__";
 
@@ -59,7 +66,7 @@ pub(super) async fn download_via_curl_blocking(
     let url_host = extract_url_host(direct_url);
     // 全局并发闸门：限制同时进行的 curl 下载数，超出排队（记录排队等待时间）。
     let queue_started = Instant::now();
-    let _permit = CURL_DOWNLOAD_GATE
+    let _permit = curl_download_gate()
         .acquire()
         .await
         .map_err(|_| anyhow!("curl 下载并发信号量已关闭"))?;

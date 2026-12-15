@@ -60,6 +60,9 @@ impl AppState {
 
     // 从配置构建运行时（含 HTTP 客户端与代理）。
     pub async fn from_config(config: Config) -> anyhow::Result<Self> {
+        // 下载并发闸门按配置初始化（Bot API 与 curl 两个通道各自计数）。
+        api::init_bot_api_download_gate(config.bot_api_download_concurrency);
+        large_file::init_download_concurrency(config.curl_download_concurrency);
         let mut builder = reqwest::Client::builder()
             .timeout(config.client_timeout)
             .connect_timeout(config.client_connect_timeout);
@@ -413,7 +416,8 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
         file_id: meta.file_id.clone(),
         file_unique_id: meta.file_unique_id.clone(),
         message_id,
-        chat_id: Some(chat_id), // 记录来源群，恢复完成时据此删消息/发回复
+        chat_id, // 记录来源群，恢复完成时据此删消息/发回复
+        chat_username: message::chat_username(msg), // 公开群 username：自动取，不写死配置
         size: meta.file_size,   // 大小分流依据（Bot API 视角的文件大小）
         retry_at: 0,            // 新任务立即可跑
         name: meta.name.clone(),
@@ -520,7 +524,7 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
         task,
         save_path,
         resume,
-        Some(chat_id),
+        chat_id,
     );
     true
 }

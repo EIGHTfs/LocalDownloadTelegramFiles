@@ -22,8 +22,10 @@ pub struct PendingTask {
     pub file_id: String,
     pub file_unique_id: String,
     pub message_id: i64,
-    // 群 id：恢复任务据此删消息/发状态回复；None=旧记录无此字段（恢复时不删不回，兼容）。
-    pub chat_id: Option<i64>,
+    // 来源群 id：恢复任务据此删消息/发状态回复。
+    pub chat_id: i64,
+    // 来源群的公开 username（消息 chat.username 自动获取，拼 t.me 链接用）；随任务持久化。
+    pub chat_username: Option<String>,
     // 消息里的文件大小（Bot API 视角）：用于大小分流——小文件直接走 Bot API，
     // 大文件跳过 Bot API 直接走解析站；None=未知（按老流程两通道都试）。
     pub size: Option<u64>,
@@ -37,14 +39,14 @@ pub struct PendingTask {
 // 失败任务的下次重试退避（秒）：避免失败后无间隔反复撞站点。
 const FAIL_RETRY_DELAY_SECS: i64 = 60;
 
-// 状态文件路径：下载目录下的 .seen.json（历史名字，兼容旧版本）。
+// 状态文件路径：下载目录下的 state.json（tasks 分节）。
 fn state_file(download_dir: &Path) -> PathBuf {
     crate::storage::state_path_for(download_dir)
 }
 
 // 已解析直链的缓存项：url 为可直接交给 curl 的下载链接，expire_at 为 Unix 秒过期时刻。
 // 需求：解析站每日解析次数有限，已解析过的直链在有效期内应直接复用，
-//       避免重复解析耗光额度。缓存随状态表 .seen.json 一起持久化，进程重启后依然可用。
+//       避免重复解析耗光额度。缓存随 state.json 的 tasks 分节持久化，进程重启后依然可用。
 // 思路：expire_at 用 Unix 秒（SystemTime），与具体时区无关；读取时用当前时间判断是否过期。
 #[derive(Clone, Debug)]
 pub struct CachedLink {
@@ -52,13 +54,13 @@ pub struct CachedLink {
     pub expire_at: i64,
     // 解析站给出的文件预期字节数：命中缓存时传给下载层做提交前大小校验。
     // 需求：缓存命中是重复下载的大头，没有 size 就等于绕开大小校验。
-    // 兼容：旧 .seen.json 没有该字段时读成 None，下载层据此跳过校验。
+    // 字段缺失或为 0 时读成 None，下载层据此跳过校验。
     pub size: Option<u64>,
 }
 
 // 传输中断时留下的直链快照：与成功缓存分开保存，避免失败链接顶掉可用的成功链接。
-// 思路：额外记 .part 当时的字节数，供下次续传时核对/记日志；状态字段与成功缓存同格兼容，
-//       读取时按 kind 区分，旧记录没有 kind 仍按成功缓存处理。
+// 思路：额外记 .part 当时的字节数，供下次续传时核对/记日志；与成功缓存同格存放，
+//       读取时按 kind 区分。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PartialLinkState {
     pub kind: String,
@@ -87,9 +89,9 @@ fn now_unix_secs() -> i64 {
 // 思路：用独立键前缀表达"这是一条缓存记录"，load_state / save_state 按 status 字段区分类型。
 const CACHE_STATUS: &str = "direct_link";
 
-// 读状态：返回 (done 集合, downloading 任务表)。
-// 需求：兼容三种历史格式——纯数组(全 done)、{uid:"done"}、{uid:"downloading"} 对象。
-// 思路：逐项判断值的类型：字符串按 tag 处理，对象按 PendingTask 解析。
+// 读状态：返回 (done 集合, downloading 任务表, 直链缓存, 中断快照)。
+// 思路：对象里 {uid:"done"} 为已完成、{uid:{status:"downloading",...}} 为待办任务、
+//       {status:"direct_link"} 为直链缓存；其它值忽略。
 pub fn load_state(
     download_dir: &Path,
 ) -> (
@@ -108,21 +110,10 @@ pub fn load_state(
     let mut links = HashMap::new();
     let mut partial_links = HashMap::new();
     match value {
-        Value::Array(list) => {
-            for item in list {
-                if let Some(id) = item.as_str() {
-                    done.insert(id.to_string());
-                }
-            }
-        }
         Value::Object(map) => {
             for (key, val) in map {
                 match val {
                     Value::String(tag) if tag == "done" => { done.insert(key); }
-                    Value::String(tag) if tag == "downloading" => {
-                        // 旧格式只有 tag 没有上下文：无法恢复，丢弃（.part 兜底会处理）。
-                        eprintln!("状态 {} 是无上下文的旧 downloading 记录，将由 .part 兜底恢复", key);
-                    }
                     Value::Object(ref obj) if obj.get("status").and_then(Value::as_str) == Some(CACHE_STATUS) => {
                         // 直链缓存项：过期项直接忽略，有效项加载进内存并按 uid 索引。
                         let (successful_link, partial_link) = parse_cached_link(&val);
@@ -158,7 +149,8 @@ fn parse_pending(value: &Value) -> Option<PendingTask> {
         file_id: value.get("file_id")?.as_str()?.to_string(),
         file_unique_id: value.get("file_unique_id")?.as_str()?.to_string(),
         message_id: value.get("message_id")?.as_i64()?,
-        chat_id: value.get("chat_id").and_then(Value::as_i64),
+        chat_id: value.get("chat_id")?.as_i64()?,
+        chat_username: value.get("chat_username").and_then(Value::as_str).map(str::to_string),
         size: value.get("size").and_then(Value::as_u64).filter(|n| *n > 0),
         retry_at: value.get("retry_at").and_then(Value::as_i64).unwrap_or(0),
         name: value.get("name")?.as_str()?.to_string(),
@@ -167,7 +159,7 @@ fn parse_pending(value: &Value) -> Option<PendingTask> {
 }
 
 // 从 JSON 对象解析直链状态：成功缓存与中断快照共用 status，靠 kind 区分。
-// 需求：失败时留下的直链不能被当成成功缓存复用，但旧记录没有 kind 时仍要保持可读。
+// 需求：失败时留下的直链不能被当成成功缓存复用。
 // 思路：返回两个可选值，由调用方分别放进 links / partial_links；字段损坏只跳过这一条。
 // size 读取：0 视为无效（当 None）——否则校验会用 expected=0 判所有非空文件"大小不符"并删掉下好的文件。
 fn read_link_size(value: &Value) -> Option<u64> {
@@ -240,6 +232,7 @@ fn save_state(
             "file_unique_id": task.file_unique_id,
             "message_id": task.message_id,
             "chat_id": task.chat_id,
+            "chat_username": task.chat_username,
             "size": task.size,
             "retry_at": task.retry_at,
             "name": task.name,
@@ -559,7 +552,8 @@ mod tests {
             file_id: "FID1".to_string(),
             file_unique_id: uid.to_string(),
             message_id: 36,
-            chat_id: Some(-1001234567890),
+            chat_id: -1001234567890,
+            chat_username: None,
             size: None,
             retry_at: 0,
             name: "a.zip".to_string(),
@@ -571,24 +565,12 @@ mod tests {
     #[test]
     fn load_state_reads_done_and_pending() {
         let dir = fresh_test_dir("state");
-        fs::write(state_file(&dir), r#"{"tasks":{"UID_DONE":"done","UID_PEND":{"status":"downloading","file_id":"F","file_unique_id":"UID_PEND","message_id":9,"name":"n.zip","save_path":"p"}}}"#).unwrap();
+        fs::write(state_file(&dir), r#"{"tasks":{"UID_DONE":"done","UID_PEND":{"status":"downloading","file_id":"F","file_unique_id":"UID_PEND","message_id":9,"chat_id":-100,"name":"n.zip","save_path":"p"}}}"#).unwrap();
         let (done, pending, links, _partial_links) = load_state(&dir);
         assert!(done.contains("UID_DONE"));
         let task = pending.get("UID_PEND").expect("pending 应加载");
         assert_eq!(task.message_id, 9);
         assert_eq!(task.name, "n.zip");
-        assert!(links.is_empty());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    // 旧格式纯数组兼容为 done。
-    #[test]
-    fn load_state_reads_legacy_array_as_done() {
-        let dir = fresh_test_dir("legacy");
-        fs::write(state_file(&dir), r#"{"tasks":["X","Y"]}"#).unwrap();
-        let (done, pending, links, _partial_links) = load_state(&dir);
-        assert!(done.contains("X") && done.contains("Y"));
-        assert!(pending.is_empty());
         assert!(links.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -690,9 +672,9 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    // 旧 .seen.json 无 size 字段：成功缓存与 partial 快照都读成 None，兼容历史数据。
+    // 缓存项无 size 字段或 size=0：成功缓存与 partial 快照都读成 None，下载层跳过大小校验。
     #[test]
-    fn legacy_cache_without_size_loads_as_none() {
+    fn cache_without_size_loads_as_none() {
         let dir = fresh_test_dir("legacy_no_size");
         let future = now_unix_secs() + 3600;
         fs::write(
@@ -733,8 +715,8 @@ mod tests {
         )
         .unwrap();
         let coordinator = DownloadCoordinator::new(&dir);
-        assert_eq!(coordinator.get_cached_link("UID_OLD").expect("旧缓存应可读").size, None);
-        assert_eq!(coordinator.get_partial_link("UID_OLD_PARTIAL").expect("旧快照应可读").size, None);
+        assert_eq!(coordinator.get_cached_link("UID_OLD").expect("无 size 的缓存应可读").size, None);
+        assert_eq!(coordinator.get_partial_link("UID_OLD_PARTIAL").expect("无 size 的快照应可读").size, None);
         // size=0 视为无效：不能让校验用 expected=0 把非空文件判"大小不符"并删掉下好的文件。
         assert_eq!(coordinator.get_cached_link("UID_ZERO_SIZE").expect("应可读").size, None);
         assert_eq!(coordinator.get_partial_link("UID_ZERO_PARTIAL").expect("应可读").size, None);
