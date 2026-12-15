@@ -27,9 +27,15 @@ pub struct PendingTask {
     // 消息里的文件大小（Bot API 视角）：用于大小分流——小文件直接走 Bot API，
     // 大文件跳过 Bot API 直接走解析站；None=未知（按老流程两通道都试）。
     pub size: Option<u64>,
+    // 下次允许重试的 unix 秒；0=立即可试。失败后由 mark_failed 设为 now+退避，
+    // 后台 tick 到期才重新投递（避免失败任务无间隔重试）。
+    pub retry_at: i64,
     pub name: String,
     pub save_path: String,
 }
+
+// 失败任务的下次重试退避（秒）：避免失败后无间隔反复撞站点。
+const FAIL_RETRY_DELAY_SECS: i64 = 60;
 
 // 状态文件路径：下载目录下的 .seen.json（历史名字，兼容旧版本）。
 fn state_file(download_dir: &Path) -> PathBuf {
@@ -161,6 +167,7 @@ fn parse_pending(value: &Value) -> Option<PendingTask> {
         message_id: value.get("message_id")?.as_i64()?,
         chat_id: value.get("chat_id").and_then(Value::as_i64),
         size: value.get("size").and_then(Value::as_u64).filter(|n| *n > 0),
+        retry_at: value.get("retry_at").and_then(Value::as_i64).unwrap_or(0),
         name: value.get("name")?.as_str()?.to_string(),
         save_path: value.get("save_path")?.as_str()?.to_string(),
     })
@@ -241,6 +248,7 @@ fn save_state(
             "message_id": task.message_id,
             "chat_id": task.chat_id,
             "size": task.size,
+            "retry_at": task.retry_at,
             "name": task.name,
             "save_path": task.save_path,
         }));
@@ -456,9 +464,27 @@ impl DownloadCoordinator {
     //       状态表是唯一任务清单，失败后必须留着，重启 recoverable_tasks 才能扫到并续传。
     // .part 与直链缓存同时保留，续传从断点接。
     pub fn mark_failed(&self, uid: &str) {
-        // 不删 pending——保留完整任务上下文供恢复。
+        // 不删 pending——保留完整任务上下文供恢复；设下次重试时间（退避），
+        // 由后台 tick / 启动恢复在到期后重新投递。
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(task) = pending.get_mut(uid) {
+                task.retry_at = now_unix_secs() + FAIL_RETRY_DELAY_SECS;
+            }
+        }
         self.flush();
         self.release_lock(uid);
+    }
+
+    // 到期可重试的任务（pending 里锁已失效且 retry_at <= now）。
+    // 需求：失败任务不能等 Telegram 新消息触发才恢复；后台 tick 周期扫描这里重新投递。
+    pub fn due_retry_tasks(&self, now: i64) -> Vec<PendingTask> {
+        let pending = self.pending.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        pending
+            .into_values()
+            .filter(|task| !self.lock_alive(&task.file_unique_id))
+            .filter(|task| task.retry_at == 0 || task.retry_at <= now)
+            .collect()
     }
 
     // 落盘当前状态。
@@ -544,6 +570,7 @@ mod tests {
             message_id: 36,
             chat_id: Some(-1001234567890),
             size: None,
+            retry_at: 0,
             name: "a.zip".to_string(),
             save_path: "downloads/a.zip".to_string(),
         }

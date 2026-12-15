@@ -80,10 +80,9 @@ pub fn spawn_task(
                     MessagePolicy::global().delete_original(StatusReplyKind::Failed)
                 };
                 if config.delete_after && delete_allowed && coordinator.is_done(&task.file_unique_id) {
-                    match api::delete_message(&client, &config.base, chat_id, task.message_id).await {
-                        Ok(()) => tracing::debug!("消息已删除"),
-                        Err(err) => tracing::warn!(error = %err, "删除消息失败"),
-                    }
+                    // 走持久化待删队列：先登记→删除→重启后 recover 补删（此前直接 await，重启会丢）。
+                    api::delete_message_durably(&client, &config.base, chat_id, task.message_id);
+                    tracing::info!(message_id = task.message_id, "已登记删除原消息（持久化队列）");
                 } else {
                     tracing::debug!("保留消息（下载失败、策略不允许删除或配置为不删除）");
                 }

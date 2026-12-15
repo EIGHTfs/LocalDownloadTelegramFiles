@@ -24,11 +24,15 @@ async fn main() -> Result<()> {
 
     // 重启窗口内发出的状态回复不能永久留在群里：用配置里的 base + 一个轻量 reqwest client
     // 恢复未过期的定时删除（不引入新依赖，client 只用于启动恢复的删除任务）。
-    let recover_client = reqwest::Client::builder()
+    // 恢复删除同样要走代理（与主 client 一致），否则直连 api.telegram.org 会失败、恢复形同虚设。
+    let mut recover_builder = reqwest::Client::builder()
         .timeout(config.client_timeout)
-        .connect_timeout(config.client_connect_timeout)
-        .build()
-        .context("构造待删消息恢复 client 失败")?;
+        .connect_timeout(config.client_connect_timeout);
+    if !config.proxy_url.trim().is_empty() {
+        recover_builder = recover_builder
+            .proxy(reqwest::Proxy::all(&config.proxy_url).context("恢复 client 代理地址无效")?);
+    }
+    let recover_client = recover_builder.build().context("构造待删消息恢复 client 失败")?;
     api::recover_ephemeral_deletes(&recover_client, &config.base);
 
     tracing::info!(
@@ -46,6 +50,8 @@ async fn main() -> Result<()> {
     let state = AppState::from_config(config).await?;
     tracing::info!(state_file = ?state.config.download_dir.join(".seen.json"), "下载协调器就绪");
     runtime::recover(&state);
+    runtime::recover_dedup(&state);
+    runtime::spawn_retry_ticker(&state);
     runtime::run_loop(state).await;
     Ok(())
 }

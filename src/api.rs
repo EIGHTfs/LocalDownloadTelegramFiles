@@ -98,6 +98,31 @@ async fn telegram_post(
     ))
 }
 
+// 统一入口：把"要删的一条消息"登记进持久化待删队列并立即安排删除。
+// 需求：下载完成后的"删原消息"等删除操作此前是直接 await delete，重启窗口内会丢；
+//       统一走待删队列：先登记落盘 → 删除 → 重启后 recover_ephemeral_deletes 补删。
+// 用途：所有需要"必定删掉（跨重启也不丢）"的消息删除都调这里。
+pub fn delete_message_durably(
+    client: &reqwest::Client,
+    base: &str,
+    chat_id: i64,
+    message_id: i64,
+) {
+    let store = PendingDeleteStore::global();
+    let delete_at = now_unix_secs();
+    if let Err(err) = store.add(PendingDelete { chat_id, message_id, delete_at }) {
+        tracing::warn!(message_id, error = %err, "登记待删消息失败");
+    }
+    spawn_ephemeral_delete(
+        client,
+        base,
+        store,
+        chat_id,
+        message_id,
+        std::time::Duration::ZERO,
+    );
+}
+
 // 状态回复的统一删除任务：正常 30s 定时与重启恢复都走这里，保证删除后从待删清单移除。
 // 需求意图：删除成功/失败（消息已不存在）都要清掉清单条目，否则重启恢复会反复尝试；
 //           spawn 的生命周期由 tokio runtime 持有，bot 关闭时任务随之取消，无需额外句柄。

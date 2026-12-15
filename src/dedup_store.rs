@@ -87,6 +87,21 @@ impl DedupStore {
         Ok(mine)
     }
 
+    // 移除一组已清理的待办（按 chat + dup_message_id 定位）；自动去重删除成功后调用。
+    pub fn remove_pending(&self, chat_id: i64, dup_message_id: i64) -> Result<()> {
+        let mut guard = self.state.lock().expect("dedup store mutex poisoned");
+        guard
+            .pending
+            .retain(|record| !(record.chat_id == chat_id && record.dup_message_id == dup_message_id));
+        write_dedup_file(&self.path, &guard)
+    }
+
+    // 全部待清理记录快照：启动恢复用（自动去重群遗留的未完成删除）。
+    pub fn pending_snapshot(&self) -> Vec<PendingDedup> {
+        let guard = self.state.lock().expect("dedup store mutex poisoned");
+        guard.pending.clone()
+    }
+
     // 暴露文件路径供日志与测试核对。
     pub fn path(&self) -> &Path {
         &self.path

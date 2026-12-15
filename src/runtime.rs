@@ -145,6 +145,92 @@ pub fn recover(state: &AppState) {
     }
 }
 
+// 启动恢复：自动去重群里上次崩溃/重启前未完成的"删重复消息"待办。
+// 需求：自动去重的删除原本是 fire-and-forget spawn，重启会丢在途任务、重复消息留群里；
+//       现在删除前先落 pending（dup_message_id + reply_message_id=0），启动时补删。
+pub fn recover_dedup(state: &AppState) {
+    let pending = state.dedup_store.pending_snapshot();
+    let auto_records: Vec<_> = pending
+        .into_iter()
+        .filter(|record| state.dedup_store.is_auto(record.chat_id))
+        .collect();
+    if auto_records.is_empty() {
+        return;
+    }
+    tracing::info!(count = auto_records.len(), "启动恢复：自动去重待清理记录");
+    let client = state.client.clone();
+    let base = state.config.base.clone();
+    let store = state.dedup_store.clone();
+    tokio::spawn(async move {
+        for record in auto_records {
+            let mut ok = true;
+            if record.dup_message_id != 0 {
+                match api::delete_message(&client, &base, record.chat_id, record.dup_message_id).await {
+                    Ok(()) => tracing::info!(message_id = record.dup_message_id, "自动去重恢复：已删除重复文件消息"),
+                    Err(err) => {
+                        ok = false;
+                        tracing::warn!(message_id = record.dup_message_id, error = %err, "自动去重恢复：删除重复文件消息失败");
+                    }
+                }
+            }
+            if record.reply_message_id != 0 {
+                match api::delete_message(&client, &base, record.chat_id, record.reply_message_id).await {
+                    Ok(()) => tracing::info!(message_id = record.reply_message_id, "自动去重恢复：已删除提示回复"),
+                    Err(err) => tracing::warn!(message_id = record.reply_message_id, error = %err, "自动去重恢复：删除提示回复失败"),
+                }
+            }
+            if ok {
+                if let Err(err) = store.remove_pending(record.chat_id, record.dup_message_id) {
+                    tracing::warn!(error = %err, "自动去重恢复：移除待清理记录失败");
+                }
+            }
+        }
+    });
+}
+
+// 后台重试 tick：不等 Telegram 新消息，周期扫描 pending 里"到期且锁失效"的任务重新投递。
+// 需求：失败的任务（mark_failed 保留 pending + retry_at 退避）不能靠"下次转发/重启"才恢复；
+//       独立的内部调度器保证没有新消息时也能继续重试。
+pub fn spawn_retry_ticker(state: &AppState) {
+    let client = state.client.clone();
+    let config = state.config.clone();
+    let health = state.health.clone();
+    let coordinator = state.coordinator.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            ticker.tick().await;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let due = coordinator.due_retry_tasks(now);
+            if due.is_empty() {
+                continue;
+            }
+            tracing::info!(count = due.len(), "后台 tick：重新投递到期任务");
+            for task in due {
+                let (acquired, _) = coordinator.try_acquire(&task);
+                if !acquired {
+                    continue;
+                }
+                let save_path = std::path::PathBuf::from(&task.save_path);
+                let chat_id = task.chat_id;
+                tasks::spawn_task(
+                    client.clone(),
+                    config.clone(),
+                    health.clone(),
+                    coordinator.clone(),
+                    task,
+                    save_path,
+                    true,
+                    chat_id,
+                );
+            }
+        }
+    });
+}
+
 // 长轮询主循环：收 update → 先落盘 → 再推进 offset（向 Telegram 确认）→ 处理。
 // 需求：Bot API 一旦确认（offset 推进）就不再返回该 update，先落盘再确认才能防丢；
 //       重启后从上次 offset 继续拉取，并重放未处理完的 update。失败 3 秒重试，不退出进程。
@@ -170,10 +256,13 @@ pub async fn run_loop(state: AppState) {
         let empty = Vec::new();
         let batch = updates.as_array().unwrap_or(&empty);
         // 先落盘（原子写成功才推进 offset）；失败不确认，下轮 getUpdates 重取同一批。
-        if !batch.is_empty() && !state.inbox.record(batch) {
-            tracing::warn!("消息落盘失败，本轮不确认（下轮重试）");
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            continue;
+        if !batch.is_empty() {
+            if !state.inbox.record(batch) {
+                tracing::warn!("消息落盘失败，本轮不确认（下轮重试）");
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            }
+            tracing::info!(count = batch.len(), offset = state.inbox.offset(), "收件箱落盘并推进 offset");
         }
         replay_pending(&state);
     }
@@ -182,7 +271,11 @@ pub async fn run_loop(state: AppState) {
 // 处理收件箱里所有尚未处理的 update（按落盘顺序），逐条标记完成。
 // 需求：处理后再标记 done；若处理中崩溃，重启会重放该 update（可能重复但不丢）。
 fn replay_pending(state: &AppState) {
-    for update in state.inbox.pending() {
+    let pending = state.inbox.pending();
+    if !pending.is_empty() {
+        tracing::info!(count = pending.len(), "开始处理收件箱 update");
+    }
+    for update in pending {
         let update_id = update
             .get("update_id")
             .and_then(|v| v.as_i64())
@@ -321,6 +414,7 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
         message_id,
         chat_id: Some(chat_id), // 记录来源群，恢复完成时据此删消息/发回复
         size: meta.file_size,   // 大小分流依据（Bot API 视角的文件大小）
+        retry_at: 0,            // 新任务立即可跑
         name: meta.name.clone(),
         save_path: save_path.to_string_lossy().to_string(),
     };
@@ -336,19 +430,37 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
         let base = state.config.base.clone();
         let dedup_store = state.dedup_store.clone();
         let delete_after = state.config.delete_after;
+        tracing::info!(auto_dedup, message_id, file = %meta.name, "重复文件跳过下载");
         tokio::spawn(
             async move {
                 if auto_dedup {
+                    // 先落盘待清理记录（崩溃/重启后启动恢复补删），删成功后再移除。
+                    // reply_message_id=0 表示没有需要清理的常驻回复（提示自身按 TTL 自毁）。
+                    match dedup_store.add_pending(PendingDedup {
+                        chat_id,
+                        dup_message_id: message_id,
+                        reply_message_id: 0,
+                    }) {
+                        Ok(()) => tracing::info!(message_id, "自动去重：已登记待清理"),
+                        Err(err) => tracing::warn!(message_id, error = %err, "自动去重：登记待清理失败"),
+                    }
                     // 提示按策略自毁，不常驻；用 DedupNotice 的 TTL（默认 30s）。
                     // 先发提示再删重复消息：reply_to 指向尚存在的消息，避免 Telegram 拒绝挂回复。
                     if let Err(err) = api::send_self_destruct_hint(
                         &client, &base, chat_id, Some(message_id), &reply_text, StatusReplyKind::DedupNotice,
                     ).await {
                         tracing::warn!(error = %err, "发送自动去重提示失败");
+                    } else {
+                        tracing::info!(message_id, "自动去重：已发自毁提示");
                     }
                     // 自动模式：删除重复文件消息。
                     match api::delete_message(&client, &base, chat_id, message_id).await {
-                        Ok(()) => tracing::debug!(message_id, "自动去重：已删除重复文件消息"),
+                        Ok(()) => {
+                            tracing::info!(message_id, "自动去重：已删除重复文件消息");
+                            if let Err(err) = dedup_store.remove_pending(chat_id, message_id) {
+                                tracing::warn!(message_id, error = %err, "自动去重：移除待清理记录失败");
+                            }
+                        }
                         Err(err) => tracing::warn!(message_id, error = %err, "自动去重：删除重复文件消息失败"),
                     }
                     return;
@@ -364,12 +476,13 @@ fn handle_message(state: &AppState, msg: &Value) -> bool {
                 } else {
                     match api::send_status_with_id(&client, &base, chat_id, Some(message_id), &reply_text).await {
                         Ok(reply_message_id) => {
-                            if let Err(err) = dedup_store.add_pending(PendingDedup {
+                            match dedup_store.add_pending(PendingDedup {
                                 chat_id,
                                 dup_message_id: message_id,
                                 reply_message_id,
                             }) {
-                                tracing::warn!(error = %err, "记录待清理重复消息失败");
+                                Ok(()) => tracing::info!(message_id, reply_message_id, "已记录待清理重复消息"),
+                                Err(err) => tracing::warn!(error = %err, "记录待清理重复消息失败"),
                             }
                         }
                         Err(err) => tracing::warn!(error = %err, "发送跳过重复提示失败"),
@@ -589,19 +702,35 @@ async fn handle_dedup_command(
     }
 
     // 无参数 /dedup（含 /dedup@bot）：手动清理一次。
-    // 取走当前 chat 的全部 pending 并清空，逐条删重复文件消息 + bot 跳过回复。
-    let pending = dedup_store.take_pending(chat_id)?;
+    // 取快照（不预先清空）：逐条删除，成功（或本就不存在）才移除记录——重启/失败不丢待清理项。
+    let pending: Vec<_> = dedup_store
+        .pending_snapshot()
+        .into_iter()
+        .filter(|record| record.chat_id == chat_id)
+        .collect();
     let cleaned = pending.len();
     for record in pending {
-        match api::delete_message(client, base, chat_id, record.dup_message_id).await {
-            Ok(()) => tracing::debug!(message_id = record.dup_message_id, "手动清理：已删重复消息"),
-            Err(err) => tracing::warn!(message_id = record.dup_message_id, error = %err, "手动清理：删重复消息失败"),
-        }
-        match api::delete_message(client, base, chat_id, record.reply_message_id).await {
-            Ok(()) => tracing::debug!(message_id = record.reply_message_id, "手动清理：已删跳过回复"),
-            Err(err) => tracing::warn!(message_id = record.reply_message_id, error = %err, "手动清理：删跳过回复失败"),
+        // 未找到=已删，视为清理完成；其他失败保留记录下次再试。
+        let dup_done = match api::delete_message(client, base, chat_id, record.dup_message_id).await {
+            Ok(()) => true,
+            Err(err) => {
+                let text = format!("{:#}", err);
+                if text.contains("message to delete not found") {
+                    true
+                } else {
+                    tracing::warn!(message_id = record.dup_message_id, error = %text, "手动清理：删重复消息失败，保留记录");
+                    false
+                }
+            }
+        };
+        let _ = api::delete_message(client, base, chat_id, record.reply_message_id).await;
+        if dup_done {
+            if let Err(err) = dedup_store.remove_pending(chat_id, record.dup_message_id) {
+                tracing::warn!(error = %err, "手动清理：移除待清理记录失败");
+            }
         }
     }
+    tracing::info!(cleaned, "手动清理完成");
     let reply = format!("已清理 {} 组重复", cleaned);
     api::send_ephemeral_status(client, base, chat_id, Some(message_id), &reply, StatusReplyKind::DedupNotice).await?;
     Ok(())
