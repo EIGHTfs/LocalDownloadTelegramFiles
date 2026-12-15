@@ -81,6 +81,7 @@ impl UpdateInbox {
         };
         let mut changed = false;
         let mut max_update_id = state.offset - 1;
+        let mut fresh: Vec<Value> = Vec::new();
         for update in updates {
             let Some(update_id) = update.get("update_id").and_then(Value::as_i64) else {
                 continue;
@@ -91,6 +92,7 @@ impl UpdateInbox {
             }
             state.seen.insert(update_id);
             state.pending.push(update.clone());
+            fresh.push(update.clone());
             changed = true;
             if update_id > max_update_id {
                 max_update_id = update_id;
@@ -108,6 +110,8 @@ impl UpdateInbox {
             state.offset = old_offset;
             return false;
         }
+        // 落盘成功后追加原始 payload 存档（best-effort，失败不影响主流程）。
+        append_payload_archive(&self.path, &fresh);
         true
     }
 
@@ -121,6 +125,37 @@ impl UpdateInbox {
             .retain(|u| u.get("update_id").and_then(Value::as_i64) != Some(update_id));
         trim_seen(&mut state);
         let _ = flush_locked(&self.path, &state);
+    }
+}
+
+// 原始 update payload 存档：追加写 .updates.jsonl（每行一条原始 Update JSON）。
+// 需求：seen 只有 update_id 数字，反推不出任何消息内容；存档后可用 update_id 反查
+//       chat_id / message_id / 文件名等（故障恢复、事后排查）。
+// 思路：只追加（不随 mark_done 重写）；超过大小上限时把当前归档轮转为 .old 再重开。
+const ARCHIVE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+fn archive_path(inbox_path: &Path) -> PathBuf {
+    inbox_path.with_file_name(".updates.jsonl")
+}
+
+fn append_payload_archive(inbox_path: &Path, updates: &[Value]) {
+    if updates.is_empty() {
+        return;
+    }
+    let path = archive_path(inbox_path);
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() > ARCHIVE_MAX_BYTES {
+            let _ = fs::rename(&path, inbox_path.with_file_name(".updates.jsonl.old"));
+        }
+    }
+    let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) else {
+        return;
+    };
+    for update in updates {
+        if let Ok(line) = serde_json::to_string(update) {
+            use std::io::Write as _;
+            let _ = writeln!(file, "{}", line);
+        }
     }
 }
 
@@ -224,6 +259,19 @@ mod tests {
         assert_eq!(*ids.last().unwrap(), total);
         // offset = max_seen + 1 仍成立。
         assert_eq!(parsed["offset"].as_i64().unwrap(), total + 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn payload_archive_appends_raw_updates() {
+        let dir = fresh_dir("archive");
+        let inbox = UpdateInbox::load(&dir);
+        let updates = vec![json!({"update_id": 1, "message": {"message_id": 7, "chat": {"id": -100}}})];
+        assert!(inbox.record(&updates));
+        let archive = fs::read_to_string(dir.join(".updates.jsonl")).unwrap();
+        let line: Value = serde_json::from_str(archive.lines().next().unwrap()).unwrap();
+        assert_eq!(line["update_id"], 1);
+        assert_eq!(line["message"]["message_id"], 7);
         fs::remove_dir_all(dir).unwrap();
     }
 
