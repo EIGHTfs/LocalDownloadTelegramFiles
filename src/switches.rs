@@ -111,10 +111,7 @@ fn write_switches_atomic(path: &Path, states: &HashMap<i64, bool>) -> Result<()>
     }
     let content = serde_json::to_string_pretty(&Value::Object(object))
         .context("序列化开关状态失败")?;
-    let temp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    fs::write(&temp_path, content)
-        .with_context(|| format!("写入开关临时文件失败: {:?}", temp_path))?;
-    fs::rename(&temp_path, path)
+    crate::storage::write_text_atomic(path, &content)
         .with_context(|| format!("原子替换开关文件失败: {:?}", path))?;
     Ok(())
 }

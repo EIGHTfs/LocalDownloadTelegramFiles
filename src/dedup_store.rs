@@ -154,9 +154,7 @@ fn write_dedup_file(path: &Path, state: &DedupFile) -> Result<()> {
         fs::create_dir_all(parent).with_context(|| format!("创建去重状态目录失败: {:?}", parent))?;
     }
     let content = serde_json::to_string_pretty(state).context("序列化去重状态失败")?;
-    let temp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    fs::write(&temp_path, content)
-        .with_context(|| format!("写去重状态临时文件失败: {:?}", temp_path))?;
-    fs::rename(&temp_path, path).with_context(|| format!("原子替换去重状态文件失败: {:?}", path))?;
+    crate::storage::write_text_atomic(path, &content)
+        .with_context(|| format!("原子替换去重状态文件失败: {:?}", path))?;
     Ok(())
 }

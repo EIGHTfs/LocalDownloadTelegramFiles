@@ -281,9 +281,8 @@ fn save_state(
         }));
     }
     let text = serde_json::to_string_pretty(&Value::Object(object)).context("序列化下载状态失败")?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, text).with_context(|| format!("写状态临时文件失败: {:?}", tmp))?;
-    fs::rename(&tmp, &path).with_context(|| format!("提交状态文件失败: {:?}", path))?;
+    crate::storage::write_text_atomic(&path, &text)
+        .with_context(|| format!("提交状态文件失败: {:?}", path))?;
     Ok(())
 }
 

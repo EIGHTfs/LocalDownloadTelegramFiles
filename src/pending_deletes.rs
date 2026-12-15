@@ -148,10 +148,7 @@ fn write_pending_deletes_atomic(path: &Path, entries: &[PendingDelete]) -> Resul
     }
     let content =
         serde_json::to_string_pretty(entries).context("序列化待删清单失败")?;
-    let temp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    fs::write(&temp_path, content)
-        .with_context(|| format!("写入待删清单临时文件失败: {:?}", temp_path))?;
-    fs::rename(&temp_path, path)
+    crate::storage::write_text_atomic(path, &content)
         .with_context(|| format!("原子替换待删清单文件失败: {:?}", path))?;
     Ok(())
 }

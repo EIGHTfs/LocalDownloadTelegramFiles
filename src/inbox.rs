@@ -181,14 +181,7 @@ fn flush_locked(path: &Path, state: &InboxState) -> bool {
         "pending": state.pending,
         "seen": sorted_seen,
     });
-    let tmp = path.with_extension("json.tmp");
-    let Ok(text) = serde_json::to_string(&body) else {
-        return false;
-    };
-    if fs::write(&tmp, text).is_err() {
-        return false;
-    }
-    fs::rename(&tmp, path).is_ok()
+    crate::storage::write_json_atomic(path, &body).is_ok()
 }
 
 #[cfg(test)]
