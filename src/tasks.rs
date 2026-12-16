@@ -46,6 +46,7 @@ pub fn spawn_task(
             let added_base = config.base.clone();
             let added_name = task.name.clone();
             let added_message_id = task.message_id;
+            let added_size = task.size;
             tokio::spawn(async move {
                 let sender = NotifySender {
                     client: &added_client,
@@ -53,7 +54,7 @@ pub fn spawn_task(
                     chat_id,
                     reply_to: Some(added_message_id),
                 };
-                let payload = NotifyPayload { file_name: added_name };
+                let payload = NotifyPayload { file_name: added_name, size_bytes: added_size };
                 if let Err(err) = notify::emit_notify(NotifyEvent::Queued, &sender, &payload).await {
                     tracing::warn!(error = %err, "发送已添加下载通知失败");
                 }
@@ -68,7 +69,7 @@ pub fn spawn_task(
                 chat_id,
                 reply_to: Some(task.message_id),
             };
-            let payload = NotifyPayload { file_name: task.name.clone() };
+            let payload = NotifyPayload { file_name: task.name.clone(), size_bytes: task.size };
             if let Err(err) = notify::emit_notify(event, &sender, &payload).await {
                 tracing::warn!(error = %err, "发送下载结果通知失败");
             }

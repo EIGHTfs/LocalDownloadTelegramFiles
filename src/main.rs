@@ -54,6 +54,12 @@ async fn main() -> Result<()> {
     runtime::recover(&state);
     runtime::recover_dedup(&state);
     runtime::spawn_retry_ticker(&state);
+    // 批量通知 flusher：周期检查窗口到期的聚合桶并合并发送（1s 间隔，窗口本身 8s）。
+    local_download_telegram_files::notify::spawn_batch_flusher(
+        state.bot_api_client.clone(),
+        state.config.base.clone(),
+        std::time::Duration::from_secs(1),
+    );
     runtime::run_loop(state).await;
     Ok(())
 }

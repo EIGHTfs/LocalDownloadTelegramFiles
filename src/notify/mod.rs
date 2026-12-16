@@ -7,7 +7,8 @@
 
 use anyhow::Result;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 // 命令回复策略（/switch、/dedup 等请求-响应）留在 policy 子模块，不进主注册表。
 pub mod policy;
@@ -33,11 +34,15 @@ pub enum Delivery {
     Silent,
     // 立即发；ttl_secs=0 表示常驻不删（区别于 Silent：发但不安排自毁）
     Immediate { ttl_secs: u64 },
+    // 窗口内聚合：满 max_items 立即 flush，否则窗口到期由后台 ticker flush
+    Batch { window_secs: u64, max_items: usize, ttl_secs: u64 },
 }
 
 // 渲染所需的业务数据。
+#[derive(Clone, Debug)]
 pub struct NotifyPayload {
     pub file_name: String,
+    pub size_bytes: Option<u64>,
 }
 
 // 一个通知类型的完整声明：id / 事件 / 渲染 / 默认投递 / 是否参与删原消息。
@@ -45,6 +50,8 @@ pub struct Notifier {
     pub id: &'static str,
     pub event: NotifyEvent,
     pub render: fn(&NotifyPayload) -> String,
+    // 批量汇总的标题模板（含 {count}）；None 表示该类型不支持批量。
+    pub batch_headline: Option<&'static str>,
     pub default_delivery: Delivery,
     pub delete_original: bool,
 }
@@ -65,13 +72,14 @@ fn render_failed(payload: &NotifyPayload) -> String {
     format!("下载失败，消息已保留待重试: {}", payload.file_name)
 }
 
-// 静态注册表：编译期确定，函数指针无虚表、无数堆分配。
+// 静态注册表：编译期确定，函数指针无虚表、无堆分配。
 // delete_original 保持现状语义（下载成功删原消息、失败保留），不因通知静音而改变。
 pub static NOTIFIERS: &[Notifier] = &[
     Notifier {
         id: "read",
         event: NotifyEvent::Read,
         render: render_read,
+        batch_headline: None,
         // 默认静音：与"已添加下载"信息重复，逐条发会刷屏。
         default_delivery: Delivery::Silent,
         delete_original: false,
@@ -80,14 +88,16 @@ pub static NOTIFIERS: &[Notifier] = &[
         id: "queued",
         event: NotifyEvent::Queued,
         render: render_queued,
-        default_delivery: Delivery::Immediate { ttl_secs: 30 },
+        batch_headline: Some("📥 已添加 {count} 个下载："),
+        default_delivery: Delivery::Batch { window_secs: 8, max_items: 10, ttl_secs: 30 },
         delete_original: false,
     },
     Notifier {
         id: "completed",
         event: NotifyEvent::Completed,
         render: render_completed,
-        default_delivery: Delivery::Immediate { ttl_secs: 30 },
+        batch_headline: Some("✅ 已完成 {count} 个："),
+        default_delivery: Delivery::Batch { window_secs: 8, max_items: 10, ttl_secs: 30 },
         // 下载成功删原消息：现状默认行为，必须保持 true。
         delete_original: true,
     },
@@ -95,6 +105,7 @@ pub static NOTIFIERS: &[Notifier] = &[
         id: "failed",
         event: NotifyEvent::Failed,
         render: render_failed,
+        batch_headline: None,
         // 失败回复常驻不删：排查依据要留在群里。
         default_delivery: Delivery::Immediate { ttl_secs: 0 },
         delete_original: false,
@@ -105,6 +116,7 @@ pub static NOTIFIERS: &[Notifier] = &[
 pub struct Registered {
     pub id: &'static str,
     pub render: fn(&NotifyPayload) -> String,
+    pub batch_headline: Option<&'static str>,
     pub delivery: Delivery,
     pub delete_original: bool,
 }
@@ -121,6 +133,7 @@ impl Registry {
             by_event.entry(def.event).or_default().push(Registered {
                 id: def.id,
                 render: def.render,
+                batch_headline: def.batch_headline,
                 delivery: def.default_delivery,
                 delete_original: def.delete_original,
             });
@@ -144,6 +157,82 @@ pub fn registry() -> &'static Registry {
     GLOBAL.get_or_init(Registry::from_defaults)
 }
 
+// ============ Batch 聚合缓冲 ============
+// 按 (chat_id, notifier.id) 分桶：窗口从第一条进入时开始计时，
+// 满 max_items 立即 flush，否则窗口到期由后台 ticker flush。
+// 缓冲在内存，进程崩溃会丢（都是状态提示，任务状态不依赖它）。
+
+struct Bucket {
+    items: Vec<NotifyPayload>,
+    opened_at: Instant,
+    window: Duration,
+    max_items: usize,
+    ttl_secs: u64,
+    headline: &'static str,
+}
+
+type BucketKey = (i64, &'static str);
+
+fn buckets() -> &'static Mutex<HashMap<BucketKey, Bucket>> {
+    static GLOBAL: OnceLock<Mutex<HashMap<BucketKey, Bucket>>> = OnceLock::new();
+    GLOBAL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// 推入一条待聚合通知；桶满时返回该桶（调用方立即 flush），否则返回 None 等窗口到期。
+fn push_to_bucket(
+    chat_id: i64,
+    notifier: &Registered,
+    payload: NotifyPayload,
+    window_secs: u64,
+    max_items: usize,
+    ttl_secs: u64,
+) -> Option<Bucket> {
+    let headline = notifier.batch_headline?;
+    let mut guard = buckets().lock().unwrap_or_else(|err| err.into_inner());
+    let key: BucketKey = (chat_id, notifier.id);
+    let bucket = guard.entry(key).or_insert_with(|| Bucket {
+        items: Vec::new(),
+        opened_at: Instant::now(),
+        window: Duration::from_secs(window_secs),
+        max_items,
+        ttl_secs,
+        headline,
+    });
+    bucket.items.push(payload);
+    if bucket.items.len() >= bucket.max_items {
+        return guard.remove(&key);
+    }
+    None
+}
+
+// 取走所有窗口已到期的桶（纯逻辑，便于测试）；无到期返回空。
+fn take_expired_buckets() -> Vec<(BucketKey, Bucket)> {
+    let mut guard = buckets().lock().unwrap_or_else(|err| err.into_inner());
+    let expired: Vec<BucketKey> = guard
+        .iter()
+        .filter(|(_, bucket)| bucket.opened_at.elapsed() >= bucket.window)
+        .map(|(key, _)| *key)
+        .collect();
+    expired.into_iter().filter_map(|key| guard.remove(&key).map(|b| (key, b))).collect()
+}
+
+// 汇总渲染：标题 + 每行「- 文件名 (大小MB)」。
+// 需求：窗口聚合把 N 条压成 1 条，避免一次转发几百个文件时刷屏并撞单群限流。
+fn render_batch(headline: &str, items: &[NotifyPayload]) -> String {
+    let mut text = headline.replace("{count}", &items.len().to_string());
+    for item in items {
+        match item.size_bytes {
+            Some(bytes) => text.push_str(&format!(
+                "\n- {} ({:.1}MB)",
+                item.file_name,
+                bytes as f64 / 1024.0 / 1024.0
+            )),
+            None => text.push_str(&format!("\n- {}", item.file_name)),
+        }
+    }
+    text
+}
+
 // 发送上下文：发到哪个群、挂在哪条消息下。
 pub struct NotifySender<'a> {
     pub client: &'a reqwest::Client,
@@ -153,7 +242,7 @@ pub struct NotifySender<'a> {
 }
 
 // 统一出口：按事件查注册表，按各类型的投递策略分发。
-// 返回是否真的发了消息（Silent 返回 false）。
+// 返回是否真的发了消息（Silent / 仅入缓冲未 flush 时返回 false）。
 pub async fn emit_notify(
     event: NotifyEvent,
     sender: &NotifySender<'_>,
@@ -178,14 +267,72 @@ pub async fn emit_notify(
                 .await?;
                 sent = true;
             }
+            Delivery::Batch { window_secs, max_items, ttl_secs } => {
+                // 汇总消息覆盖多个原消息，不挂 reply_to。
+                if let Some(bucket) = push_to_bucket(
+                    sender.chat_id,
+                    item,
+                    payload.clone(),
+                    window_secs,
+                    max_items,
+                    ttl_secs,
+                ) {
+                    let text = render_batch(bucket.headline, &bucket.items);
+                    crate::api::send_status_with_ttl(
+                        sender.client,
+                        sender.base,
+                        sender.chat_id,
+                        None,
+                        &text,
+                        bucket.ttl_secs,
+                    )
+                    .await?;
+                    sent = true;
+                }
+            }
         }
     }
     Ok(sent)
 }
 
+// 后台 flusher：周期检查窗口到期的桶并 flush；interval 可注入（测试用短间隔）。
+pub fn spawn_batch_flusher(client: Arc<reqwest::Client>, base: String, interval: Duration) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        loop {
+            ticker.tick().await;
+            for ((chat_id, notifier_id), bucket) in take_expired_buckets() {
+                let text = render_batch(bucket.headline, &bucket.items);
+                tracing::info!(notifier = notifier_id, chat_id, count = bucket.items.len(), "批量通知窗口到期，合并发送");
+                if let Err(err) = crate::api::send_status_with_ttl(
+                    &client,
+                    &base,
+                    chat_id,
+                    None,
+                    &text,
+                    bucket.ttl_secs,
+                )
+                .await
+                {
+                    tracing::warn!(error = %err, "发送批量通知失败");
+                }
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn payload(name: &str) -> NotifyPayload {
+        NotifyPayload { file_name: name.to_string(), size_bytes: Some(10 * 1024 * 1024) }
+    }
+
+    fn queued() -> &'static Registered {
+        // 取注册表里 queued 的运行期形态，供缓冲测试使用。
+        &registry().notifiers_for(NotifyEvent::Queued)[0]
+    }
 
     #[test]
     fn registry_indexes_every_event() {
@@ -204,16 +351,60 @@ mod tests {
     fn read_is_silent_and_completed_deletes_original() {
         let reg = Registry::from_defaults();
         assert_eq!(reg.notifiers_for(NotifyEvent::Read)[0].delivery, Delivery::Silent);
-        // 删除语义不受静音影响：下载成功仍删原消息，失败仍保留。
+        // 删除语义不受静音/批量影响：下载成功仍删原消息，失败仍保留。
         assert!(reg.delete_original_for(NotifyEvent::Completed));
         assert!(!reg.delete_original_for(NotifyEvent::Failed));
         assert!(!reg.delete_original_for(NotifyEvent::Read));
     }
 
     #[test]
-    fn render_uses_payload_file_name() {
-        let payload = NotifyPayload { file_name: "a.zip".to_string() };
-        assert_eq!(render_read(&payload), "📥 已读取消息: a.zip");
-        assert_eq!(render_completed(&payload), "已完成下载: a.zip");
+    fn queued_and_completed_are_batched_by_default() {
+        let reg = Registry::from_defaults();
+        assert_eq!(
+            reg.notifiers_for(NotifyEvent::Queued)[0].delivery,
+            Delivery::Batch { window_secs: 8, max_items: 10, ttl_secs: 30 }
+        );
+        assert!(reg.notifiers_for(NotifyEvent::Queued)[0].batch_headline.is_some());
+        // 失败必须立即可见，不参与批量。
+        assert_eq!(
+            reg.notifiers_for(NotifyEvent::Failed)[0].delivery,
+            Delivery::Immediate { ttl_secs: 0 }
+        );
+    }
+
+    #[test]
+    fn bucket_flushes_when_full() {
+        let chat = -100_001;
+        // 逐条推入前 9 条：未满 max_items 时返回 None（等窗口）。
+        for index in 0..9 {
+            let full = push_to_bucket(chat, queued(), payload(&format!("f{}.zip", index)), 8, 10, 30);
+            assert!(full.is_none(), "未满 max_items 不应 flush");
+        }
+        // 第 10 条：桶满，立即返回整桶。
+        let full = push_to_bucket(chat, queued(), payload("f9.zip"), 8, 10, 30);
+        let bucket = full.expect("满 max_items 应立即 flush");
+        assert_eq!(bucket.items.len(), 10);
+        // flush 后桶应被移除，窗口内不会再被 ticker 重复取走。
+        assert!(take_expired_buckets().iter().all(|(key, _)| key.0 != chat));
+    }
+
+    #[test]
+    fn expired_window_is_taken_by_flusher() {
+        let chat = -100_002;
+        // 窗口设为 0 秒：推入后立即视为到期。
+        assert!(push_to_bucket(chat, queued(), payload("a.zip"), 0, 10, 30).is_none());
+        let expired = take_expired_buckets();
+        let found = expired.iter().find(|(key, _)| key.0 == chat);
+        assert!(found.is_some(), "窗口到期应由 flusher 取走");
+        assert_eq!(found.unwrap().1.items.len(), 1);
+    }
+
+    #[test]
+    fn batch_render_lists_items_with_size() {
+        let items = vec![payload("a.zip"), payload("b.rar")];
+        let text = render_batch("📥 已添加 {count} 个下载：", &items);
+        assert!(text.starts_with("📥 已添加 2 个下载："));
+        assert!(text.contains("\n- a.zip (10.0MB)"));
+        assert!(text.contains("\n- b.rar (10.0MB)"));
     }
 }

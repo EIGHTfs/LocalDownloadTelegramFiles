@@ -283,6 +283,7 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
         let read_client = state.bot_api_client.clone();
         let read_base = state.config.base.clone();
         let read_name = meta.name.clone();
+        let read_size = meta.file_size;
         tokio::spawn(async move {
             let sender = NotifySender {
                 client: &read_client,
@@ -290,7 +291,7 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
                 chat_id,
                 reply_to: Some(message_id),
             };
-            let payload = NotifyPayload { file_name: read_name };
+            let payload = NotifyPayload { file_name: read_name, size_bytes: read_size };
             if let Err(err) = notify::emit_notify(NotifyEvent::Read, &sender, &payload).await {
                 tracing::warn!(error = %err, "发送已读取消息通知失败");
             }
