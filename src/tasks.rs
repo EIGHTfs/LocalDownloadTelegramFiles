@@ -54,22 +54,35 @@ pub fn spawn_task(
                     chat_id,
                     reply_to: Some(added_message_id),
                 };
-                let payload = NotifyPayload { file_name: added_name, size_bytes: added_size };
+                let payload = NotifyPayload { file_name: added_name, size_bytes: added_size, url: None, reason: None };
                 if let Err(err) = notify::emit_notify(NotifyEvent::Queued, &sender, &payload).await {
                     tracing::warn!(error = %err, "发送已添加下载通知失败");
                 }
             });
-            let downloaded = process_task(&client, &resolver_client, &config, &resolver_sites, &health, &coordinator, &task, &save_path, resume).await;
-            // 下载成功后按配置删消息；失败时保留消息供用户重试。
-            // 状态回复：按结果类型给 kind（失败类可配置为 0 秒=不发送），文案保持脱敏不变。
-            let event = if downloaded { NotifyEvent::Completed } else { NotifyEvent::Failed };
+            let outcome = process_task(&client, &resolver_client, &config, &resolver_sites, &health, &coordinator, &task, &save_path, resume).await;
+            // 下载成功后按注册表删原消息；失败时保留消息供用户重试。
+            // 有公开链接的失败走 ManualLargeFile（发可点击链接），否则走 Failed。
+            let (event, url, reason) = match &outcome {
+                large_file::DownloadOutcome::Downloaded(_) => (NotifyEvent::Completed, None, None),
+                large_file::DownloadOutcome::NeedsManual { url, reason } if url.is_some() => {
+                    (NotifyEvent::ManualLargeFile, url.clone(), Some(reason.clone()))
+                }
+                large_file::DownloadOutcome::NeedsManual { reason, .. } => {
+                    (NotifyEvent::Failed, None, Some(reason.clone()))
+                }
+            };
             let sender = NotifySender {
                 client: &client,
                 base: &config.base,
                 chat_id,
                 reply_to: Some(task.message_id),
             };
-            let payload = NotifyPayload { file_name: task.name.clone(), size_bytes: task.size };
+            let payload = NotifyPayload {
+                file_name: task.name.clone(),
+                size_bytes: task.size,
+                url,
+                reason,
+            };
             if let Err(err) = notify::emit_notify(event, &sender, &payload).await {
                 tracing::warn!(error = %err, "发送下载结果通知失败");
             }
@@ -100,7 +113,7 @@ async fn process_task(
     task: &dedup::PendingTask,
     save_path: &std::path::Path,
     resume: bool,
-) -> bool {
+) -> large_file::DownloadOutcome {
     // 群名自动获取：任务里没带 username（如旧状态记录）时按 chat_id 用 getChat 查一次。
     let chat_username = match task.chat_username.clone() {
         Some(name) => name,
@@ -167,16 +180,18 @@ async fn process_task(
         // 重试时从 .part 断点续传（第一次可能不是 resume）。
         current_resume = true;
     };
+    // 返回完整 outcome（而非 bool）：调用方要据 url 是否存在区分
+    // "普通失败"与"有公开链接可手动下载"，两者发不同通知。
     match outcome {
         large_file::DownloadOutcome::Downloaded(size) => {
             tracing::info!(size_bytes = size, "下载完成");
             coordinator.mark_done(&task.file_unique_id);
-            true
+            large_file::DownloadOutcome::Downloaded(size)
         }
         large_file::DownloadOutcome::NeedsManual { url, reason } => {
             tracing::warn!(reason = %reason, url = url.as_deref().unwrap_or(""), "下载失败，保留消息待手动处理");
             coordinator.mark_failed(&task.file_unique_id);
-            false
+            large_file::DownloadOutcome::NeedsManual { url, reason }
         }
     }
 }

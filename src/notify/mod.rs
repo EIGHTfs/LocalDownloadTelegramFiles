@@ -25,6 +25,10 @@ pub enum NotifyEvent {
     Completed,
     // 下载失败，消息保留待重试
     Failed,
+    // 解析站拿不到直链，但有公开消息链接可手动下载
+    ManualLargeFile,
+    // 检测到重复文件，跳过下载
+    Duplicate,
 }
 
 // 投递策略：配置只覆盖这一层，文案属于代码逻辑不在配置里。
@@ -43,6 +47,9 @@ pub enum Delivery {
 pub struct NotifyPayload {
     pub file_name: String,
     pub size_bytes: Option<u64>,
+    // 手动下载链接与失败原因（仅 ManualLargeFile 用，其余事件传 None）。
+    pub url: Option<String>,
+    pub reason: Option<String>,
 }
 
 // 一个通知类型的完整声明：id / 事件 / 渲染 / 默认投递 / 是否参与删原消息。
@@ -70,6 +77,21 @@ fn render_completed(payload: &NotifyPayload) -> String {
 
 fn render_failed(payload: &NotifyPayload) -> String {
     format!("下载失败，消息已保留待重试: {}", payload.file_name)
+}
+
+fn render_manual_large(payload: &NotifyPayload) -> String {
+    let mut text = format!("⚠️ 需要手动下载: {}", payload.file_name);
+    if let Some(url) = &payload.url {
+        text.push_str(&format!("\n链接: {}", url));
+    }
+    if let Some(reason) = &payload.reason {
+        text.push_str(&format!("\n原因: {}", reason));
+    }
+    text
+}
+
+pub fn render_duplicate(payload: &NotifyPayload) -> String {
+    format!("⏭️ 文件已下载/处理中，跳过重复: {}", payload.file_name)
 }
 
 // 静态注册表：编译期确定，函数指针无虚表、无堆分配。
@@ -107,6 +129,24 @@ pub static NOTIFIERS: &[Notifier] = &[
         render: render_failed,
         batch_headline: None,
         // 失败回复常驻不删：排查依据要留在群里。
+        default_delivery: Delivery::Immediate { ttl_secs: 0 },
+        delete_original: false,
+    },
+    Notifier {
+        id: "duplicate",
+        event: NotifyEvent::Duplicate,
+        render: render_duplicate,
+        batch_headline: None,
+        // 默认静音：重复文件不逐条提示（仍会记 pending 供 /dedup 清理）。
+        default_delivery: Delivery::Silent,
+        delete_original: false,
+    },
+    Notifier {
+        id: "manual_large",
+        event: NotifyEvent::ManualLargeFile,
+        render: render_manual_large,
+        batch_headline: None,
+        // 手动下载链接必须看到且不能自毁（用户要复制链接）。
         default_delivery: Delivery::Immediate { ttl_secs: 0 },
         delete_original: false,
     },
@@ -242,13 +282,14 @@ pub struct NotifySender<'a> {
 }
 
 // 统一出口：按事件查注册表，按各类型的投递策略分发。
-// 返回是否真的发了消息（Silent / 仅入缓冲未 flush 时返回 false）。
+// 返回最后一个实际发出的消息 id：Silent / 仅入缓冲未 flush 时返回 None。
+// 去重功能需要这个 id 记 pending 供 /dedup 清理，故从 send 层一路传回。
 pub async fn emit_notify(
     event: NotifyEvent,
     sender: &NotifySender<'_>,
     payload: &NotifyPayload,
-) -> Result<bool> {
-    let mut sent = false;
+) -> Result<Option<i64>> {
+    let mut sent: Option<i64> = None;
     for item in registry().notifiers_for(event) {
         match item.delivery {
             Delivery::Silent => {
@@ -256,7 +297,7 @@ pub async fn emit_notify(
             }
             Delivery::Immediate { ttl_secs } => {
                 let text = (item.render)(payload);
-                crate::api::send_status_with_ttl(
+                let message_id = crate::api::send_status_with_ttl(
                     sender.client,
                     sender.base,
                     sender.chat_id,
@@ -265,7 +306,7 @@ pub async fn emit_notify(
                     ttl_secs,
                 )
                 .await?;
-                sent = true;
+                sent = Some(message_id);
             }
             Delivery::Batch { window_secs, max_items, ttl_secs } => {
                 // 汇总消息覆盖多个原消息，不挂 reply_to。
@@ -278,7 +319,7 @@ pub async fn emit_notify(
                     ttl_secs,
                 ) {
                     let text = render_batch(bucket.headline, &bucket.items);
-                    crate::api::send_status_with_ttl(
+                    let message_id = crate::api::send_status_with_ttl(
                         sender.client,
                         sender.base,
                         sender.chat_id,
@@ -287,7 +328,7 @@ pub async fn emit_notify(
                         bucket.ttl_secs,
                     )
                     .await?;
-                    sent = true;
+                    sent = Some(message_id);
                 }
             }
         }
@@ -326,7 +367,12 @@ mod tests {
     use super::*;
 
     fn payload(name: &str) -> NotifyPayload {
-        NotifyPayload { file_name: name.to_string(), size_bytes: Some(10 * 1024 * 1024) }
+        NotifyPayload {
+            file_name: name.to_string(),
+            size_bytes: Some(10 * 1024 * 1024),
+            url: None,
+            reason: None,
+        }
     }
 
     fn queued() -> &'static Registered {
@@ -342,6 +388,8 @@ mod tests {
             NotifyEvent::Queued,
             NotifyEvent::Completed,
             NotifyEvent::Failed,
+            NotifyEvent::ManualLargeFile,
+            NotifyEvent::Duplicate,
         ] {
             assert_eq!(reg.notifiers_for(event).len(), 1, "每个事件应有一个通知类型");
         }

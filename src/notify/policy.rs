@@ -13,9 +13,8 @@ const MESSAGE_POLICY_FILE_NAME: &str = "message_policy.json";
 // 需求意图：TTL 按类型配置（例如失败回复 0 秒=不发送），所以必须先有稳定枚举再做查表。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusReplyKind {
-    // 以下三类是命令回复（请求-响应），不进通知注册表；生命周期通知已由 notify 注册表接管。
-    // 重复文件跳过提示（去重功能专用，需拿回复 id 记 pending 供 /dedup 清理）。
-    SkippedDuplicate,
+    // 以下两类是命令回复（请求-响应），不进通知注册表；
+    // 生命周期通知与重复跳过提示已由 notify 注册表接管。
     // /switch 等命令的回复
     SwitchCommand,
     // 自动去重提示
@@ -27,16 +26,12 @@ pub enum StatusReplyKind {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct DeleteOriginalPolicy {
-    pub skipped_duplicate: bool,
     pub switch_off: bool,
 }
 
 impl Default for DeleteOriginalPolicy {
     fn default() -> Self {
-        Self {
-            skipped_duplicate: false,
-            switch_off: false,
-        }
+        Self { switch_off: false }
     }
 }
 
@@ -45,7 +40,6 @@ impl Default for DeleteOriginalPolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct StatusReplyPolicy {
-    pub skipped_duplicate: i64,
     pub switch_command: i64,
     pub dedup_notice: i64,
 }
@@ -53,7 +47,6 @@ pub struct StatusReplyPolicy {
 impl Default for StatusReplyPolicy {
     fn default() -> Self {
         Self {
-            skipped_duplicate: 30,
             switch_command: 30,
             dedup_notice: 30,
         }
@@ -116,7 +109,6 @@ impl MessagePolicy {
     // 按 kind 取状态回复 TTL；负数按 0 处理（0=不发送），避免非法配置造成长期残留消息。
     pub fn status_reply_ttl_secs(&self, kind: StatusReplyKind) -> i64 {
         let ttl = match kind {
-            StatusReplyKind::SkippedDuplicate => self.status_reply_ttl_secs.skipped_duplicate,
             StatusReplyKind::SwitchCommand => self.status_reply_ttl_secs.switch_command,
             StatusReplyKind::DedupNotice => self.status_reply_ttl_secs.dedup_notice,
         };
@@ -131,7 +123,6 @@ impl MessagePolicy {
     // 按结果类型查"是否删原消息"策略。
     pub fn delete_original(&self, kind: StatusReplyKind) -> bool {
         match kind {
-            StatusReplyKind::SkippedDuplicate => self.delete_original.skipped_duplicate,
             StatusReplyKind::SwitchCommand => self.delete_original.switch_off,
             StatusReplyKind::DedupNotice => false,
         }
@@ -141,6 +132,3 @@ impl MessagePolicy {
 // 通知文案集中定义：把散落在 tasks/runtime 的用户可见文案收口，便于以后统一改措辞。
 // 需求意图：只做字符串收敛，参数与格式保持逐字节不变，不改变任何行为。
 
-pub fn render_skipped_duplicate(file_name: &str) -> String {
-    format!("⏭️ 文件已下载/处理中，跳过重复: {}", file_name)
-}

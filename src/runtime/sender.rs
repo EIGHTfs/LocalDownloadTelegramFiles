@@ -1,5 +1,5 @@
 use super::AppState;
-use local_download_telegram_files::notify::{self, MessagePolicy, NotifyEvent, NotifyPayload, NotifySender, StatusReplyKind};
+use local_download_telegram_files::notify::{self, NotifyEvent, NotifyPayload, NotifySender, StatusReplyKind};
 use crate::tasks;
 use local_download_telegram_files::{
     api, dedup, dedup_store, message, resolver_store, switches,
@@ -195,11 +195,16 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
         // 自动去重关（默认）：照旧发常驻"跳过重复"提示，但要拿到回复 message_id
         //   记进 pending 供 /dedup 手动清理；delete_after 旧逻辑保持不变。
         let auto_dedup = state.dedup_store.is_auto(chat_id);
-        let reply_text = notify::policy::render_skipped_duplicate(&meta.name);
         let client = state.bot_api_client.clone();
         let base = state.config.base.clone();
         let dedup_store = state.dedup_store.clone();
         let delete_after = state.config.delete_after;
+        let payload = NotifyPayload {
+            file_name: meta.name.clone(),
+            size_bytes: meta.file_size,
+            url: None,
+            reason: None,
+        };
         tracing::info!(auto_dedup, message_id, file = %meta.name, "重复文件跳过下载");
         tokio::spawn(
             async move {
@@ -216,6 +221,7 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
                     }
                     // 提示按策略自毁，不常驻；用 DedupNotice 的 TTL（默认 30s）。
                     // 先发提示再删重复消息：reply_to 指向尚存在的消息，避免 Telegram 拒绝挂回复。
+                    let reply_text = notify::render_duplicate(&payload);
                     if let Err(err) = api::send_self_destruct_hint(
                         &client, &base, chat_id, Some(message_id), &reply_text, StatusReplyKind::DedupNotice,
                     ).await {
@@ -235,35 +241,34 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
                     }
                     return;
                 }
-                // 默认（自动关）：保持"跳过重复"回复常驻——用 send_status_with_id 直接发，
-                //   拿到 message_id 记入 pending 供手动 /dedup 清理（既有可见行为不变）。
-                // 策略 TTL=0 时沿用既有语义：该类型回复不发送（也不记 pending），
-                //   但仍执行下面的 delete_after 逻辑（与原路径一致）。
-                let skip_reply = MessagePolicy::global()
-                    .should_skip_status_reply(StatusReplyKind::SkippedDuplicate);
-                if skip_reply {
-                    tracing::info!("跳过重复回复按策略关闭，不发送、不记 pending");
-                } else {
-                    match api::send_status_with_id(&client, &base, chat_id, Some(message_id), &reply_text).await {
-                        Ok(reply_message_id) => {
-                            match dedup_store.add_pending(PendingDedup {
-                                chat_id,
-                                dup_message_id: message_id,
-                                reply_message_id,
-                            }) {
-                                Ok(()) => tracing::info!(message_id, reply_message_id, "已记录待清理重复消息"),
-                                Err(err) => tracing::warn!(error = %err, "记录待清理重复消息失败"),
-                            }
-                        }
-                        Err(err) => tracing::warn!(error = %err, "发送跳过重复提示失败"),
+                // 默认（自动关）：走注册表 emit_notify(Duplicate)，拿到回复 id 记入 pending
+                //   供手动 /dedup 清理；静音时不发回复但仍记 pending（reply_message_id=0）。
+                // 走注册表 emit_notify(Duplicate)：静音时不发回复，但**仍记 pending**
+                // （reply_message_id=0 表示无回复可清），这样 /dedup 仍能清掉重复文件消息。
+                let sender = NotifySender {
+                    client: &client,
+                    base: &base,
+                    chat_id,
+                    reply_to: Some(message_id),
+                };
+                let reply_message_id = match notify::emit_notify(NotifyEvent::Duplicate, &sender, &payload).await {
+                    Ok(Some(id)) => id,
+                    Ok(None) => 0,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "发送跳过重复提示失败");
+                        0
                     }
+                };
+                match dedup_store.add_pending(PendingDedup {
+                    chat_id,
+                    dup_message_id: message_id,
+                    reply_message_id,
+                }) {
+                    Ok(()) => tracing::info!(message_id, reply_message_id, "已记录待清理重复消息"),
+                    Err(err) => tracing::warn!(error = %err, "记录待清理重复消息失败"),
                 }
-                // 跳过重复消息时是否删原消息：delete_after 总开关 + 策略 skipped_duplicate 决定。
-                // 需求意图：默认 false 不改既有行为。
-                if delete_after
-                    && MessagePolicy::global()
-                        .delete_original(StatusReplyKind::SkippedDuplicate)
-                {
+                // 跳过重复消息时是否删原消息：delete_after 总开关 + 注册表 duplicate 声明决定。
+                if delete_after && notify::registry().delete_original_for(NotifyEvent::Duplicate) {
                     match api::delete_message(&client, &base, chat_id, message_id).await {
                         Ok(()) => tracing::debug!(message_id, "已删除重复消息的原消息"),
                         Err(err) => tracing::warn!(message_id, error = %err, "删除重复消息的原消息失败"),
@@ -291,7 +296,7 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
                 chat_id,
                 reply_to: Some(message_id),
             };
-            let payload = NotifyPayload { file_name: read_name, size_bytes: read_size };
+            let payload = NotifyPayload { file_name: read_name, size_bytes: read_size, url: None, reason: None };
             if let Err(err) = notify::emit_notify(NotifyEvent::Read, &sender, &payload).await {
                 tracing::warn!(error = %err, "发送已读取消息通知失败");
             }
@@ -545,7 +550,10 @@ async fn handle_dedup_command(
                 }
             }
         };
-        let _ = api::delete_message(client, base, chat_id, record.reply_message_id).await;
+        // reply_message_id=0 表示当时静音没发回复，没有可清理的回复。
+        if record.reply_message_id != 0 {
+            let _ = api::delete_message(client, base, chat_id, record.reply_message_id).await;
+        }
         if dup_done {
             if let Err(err) = dedup_store.remove_pending(chat_id, record.dup_message_id) {
                 tracing::warn!(error = %err, "手动清理：移除待清理记录失败");
