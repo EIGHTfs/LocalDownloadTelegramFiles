@@ -3,8 +3,8 @@
 //       message_id/unique_id 的 tracing Span，日志能按任务过滤排查。
 // 思路：tokio::spawn fire-and-forget；状态更新与删消息都在任务内完成；主循环只派发。
 
-use local_download_telegram_files::message_policy::{MessagePolicy, StatusReplyKind};
-use local_download_telegram_files::{api, config::{Config, ResolverSite}, dedup, large_file, message_policy};
+use local_download_telegram_files::notify::{self, NotifyEvent, NotifyPayload, NotifySender};
+use local_download_telegram_files::{api, config::{Config, ResolverSite}, dedup, large_file};
 use std::time::Duration;
 
 // spawn 内原地重试次数：失败任务不立刻出队掉到 ticker 队尾，而是在本 task 内退避重试。
@@ -47,43 +47,34 @@ pub fn spawn_task(
             let added_name = task.name.clone();
             let added_message_id = task.message_id;
             tokio::spawn(async move {
-                let added = message_policy::notify_added_download(&added_name);
-                if let Err(err) = api::send_ephemeral_status(
-                    &added_client,
-                    &added_base,
+                let sender = NotifySender {
+                    client: &added_client,
+                    base: &added_base,
                     chat_id,
-                    Some(added_message_id),
-                    &added,
-                    StatusReplyKind::Added,
-                )
-                .await
-                {
-                    tracing::warn!(error = %err, "发送已添加下载状态回复失败");
+                    reply_to: Some(added_message_id),
+                };
+                let payload = NotifyPayload { file_name: added_name };
+                if let Err(err) = notify::emit_notify(NotifyEvent::Queued, &sender, &payload).await {
+                    tracing::warn!(error = %err, "发送已添加下载通知失败");
                 }
             });
             let downloaded = process_task(&client, &resolver_client, &config, &resolver_sites, &health, &coordinator, &task, &save_path, resume).await;
             // 下载成功后按配置删消息；失败时保留消息供用户重试。
             // 状态回复：按结果类型给 kind（失败类可配置为 0 秒=不发送），文案保持脱敏不变。
-            let kind = if downloaded {
-                StatusReplyKind::Completed
-            } else {
-                StatusReplyKind::Failed
+            let event = if downloaded { NotifyEvent::Completed } else { NotifyEvent::Failed };
+            let sender = NotifySender {
+                client: &client,
+                base: &config.base,
+                chat_id,
+                reply_to: Some(task.message_id),
             };
-            let reply = if downloaded {
-                format!("已完成下载: {}", task.name)
-            } else {
-                message_policy::notify_failed_retry(&task.name)
-            };
-            if let Err(err) = api::send_ephemeral_status(&client, &config.base, chat_id, Some(task.message_id), &reply, kind).await {
-                tracing::warn!(error = %err, "发送下载状态回复失败");
+            let payload = NotifyPayload { file_name: task.name.clone() };
+            if let Err(err) = notify::emit_notify(event, &sender, &payload).await {
+                tracing::warn!(error = %err, "发送下载结果通知失败");
             }
-            // delete_after 是总开关（DELETE_AFTER_DOWNLOAD），总开关开时再按结果类型查策略。
-            // 需求意图：以后改"失败也删"只改配置不改代码；skipped_duplicate 不进本分支。
-            let delete_allowed = if downloaded {
-                MessagePolicy::global().delete_original(StatusReplyKind::Completed)
-            } else {
-                MessagePolicy::global().delete_original(StatusReplyKind::Failed)
-            };
+            // delete_after 是总开关（DELETE_AFTER_DOWNLOAD），总开关开时再按注册表查是否删。
+            // 删除语义与通知是否静音/延迟无关：completed 走 Batch 也不影响这里立即登记删除。
+            let delete_allowed = notify::registry().delete_original_for(event);
             if config.delete_after && delete_allowed && coordinator.is_done(&task.file_unique_id) {
                 // 走持久化待删队列：先登记→删除→重启后 recover 补删（此前直接 await，重启会丢）。
                 api::delete_message_durably(&client, &config.base, chat_id, task.message_id);

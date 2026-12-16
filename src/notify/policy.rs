@@ -13,15 +13,12 @@ const MESSAGE_POLICY_FILE_NAME: &str = "message_policy.json";
 // 需求意图：TTL 按类型配置（例如失败回复 0 秒=不发送），所以必须先有稳定枚举再做查表。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusReplyKind {
-    // 收到消息并占用任务时的"已读取消息"回执：与 Added（真正开始下载）语义不同，
-    // 默认静音（TTL=0），避免每个文件都发一条；需要时可在 message_policy.json 打开。
-    Read,
-    Added,
-    Completed,
-    Failed,
+    // 以下三类是命令回复（请求-响应），不进通知注册表；生命周期通知已由 notify 注册表接管。
+    // 重复文件跳过提示（去重功能专用，需拿回复 id 记 pending 供 /dedup 清理）。
     SkippedDuplicate,
+    // /switch 等命令的回复
     SwitchCommand,
-    // 自动去重时发的"已删除重复消息"提示：走定时自毁，TTL 复用策略配置。
+    // 自动去重提示
     DedupNotice,
 }
 
@@ -30,8 +27,6 @@ pub enum StatusReplyKind {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct DeleteOriginalPolicy {
-    pub downloaded: bool,
-    pub failed: bool,
     pub skipped_duplicate: bool,
     pub switch_off: bool,
 }
@@ -39,8 +34,6 @@ pub struct DeleteOriginalPolicy {
 impl Default for DeleteOriginalPolicy {
     fn default() -> Self {
         Self {
-            downloaded: true,
-            failed: false,
             skipped_duplicate: false,
             switch_off: false,
         }
@@ -52,11 +45,6 @@ impl Default for DeleteOriginalPolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct StatusReplyPolicy {
-    // "已读取消息"默认 0（不发）：它与"已添加下载"信息重复，逐条发会刷屏。
-    pub read: i64,
-    pub added: i64,
-    pub completed: i64,
-    pub failed: i64,
     pub skipped_duplicate: i64,
     pub switch_command: i64,
     pub dedup_notice: i64,
@@ -65,10 +53,6 @@ pub struct StatusReplyPolicy {
 impl Default for StatusReplyPolicy {
     fn default() -> Self {
         Self {
-            read: 0,
-            added: 30,
-            completed: 30,
-            failed: 30,
             skipped_duplicate: 30,
             switch_command: 30,
             dedup_notice: 30,
@@ -132,10 +116,6 @@ impl MessagePolicy {
     // 按 kind 取状态回复 TTL；负数按 0 处理（0=不发送），避免非法配置造成长期残留消息。
     pub fn status_reply_ttl_secs(&self, kind: StatusReplyKind) -> i64 {
         let ttl = match kind {
-            StatusReplyKind::Read => self.status_reply_ttl_secs.read,
-            StatusReplyKind::Added => self.status_reply_ttl_secs.added,
-            StatusReplyKind::Completed => self.status_reply_ttl_secs.completed,
-            StatusReplyKind::Failed => self.status_reply_ttl_secs.failed,
             StatusReplyKind::SkippedDuplicate => self.status_reply_ttl_secs.skipped_duplicate,
             StatusReplyKind::SwitchCommand => self.status_reply_ttl_secs.switch_command,
             StatusReplyKind::DedupNotice => self.status_reply_ttl_secs.dedup_notice,
@@ -151,10 +131,6 @@ impl MessagePolicy {
     // 按结果类型查"是否删原消息"策略。
     pub fn delete_original(&self, kind: StatusReplyKind) -> bool {
         match kind {
-            // 已读取消息不涉及删除原消息（任务刚开始，原消息要留着）。
-            StatusReplyKind::Read => false,
-            StatusReplyKind::Added | StatusReplyKind::Completed => self.delete_original.downloaded,
-            StatusReplyKind::Failed => self.delete_original.failed,
             StatusReplyKind::SkippedDuplicate => self.delete_original.skipped_duplicate,
             StatusReplyKind::SwitchCommand => self.delete_original.switch_off,
             StatusReplyKind::DedupNotice => false,
@@ -165,19 +141,6 @@ impl MessagePolicy {
 // 通知文案集中定义：把散落在 tasks/runtime 的用户可见文案收口，便于以后统一改措辞。
 // 需求意图：只做字符串收敛，参数与格式保持逐字节不变，不改变任何行为。
 
-pub fn notify_read_message(file_name: &str) -> String {
-    format!("📥 已读取消息: {}", file_name)
-}
-
-pub fn notify_added_download(file_name: &str) -> String {
-    format!("📥 已添加下载: {}", file_name)
-}
-
-pub fn notify_skipped_duplicate(file_name: &str) -> String {
+pub fn render_skipped_duplicate(file_name: &str) -> String {
     format!("⏭️ 文件已下载/处理中，跳过重复: {}", file_name)
 }
-
-pub fn notify_failed_retry(file_name: &str) -> String {
-    format!("下载失败，消息已保留待重试: {}", file_name)
-}
-

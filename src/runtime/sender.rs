@@ -1,5 +1,5 @@
 use super::AppState;
-use local_download_telegram_files::message_policy::{self, StatusReplyKind};
+use local_download_telegram_files::notify::{self, MessagePolicy, NotifyEvent, NotifyPayload, NotifySender, StatusReplyKind};
 use crate::tasks;
 use local_download_telegram_files::{
     api, dedup, dedup_store, message, resolver_store, switches,
@@ -195,7 +195,7 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
         // 自动去重关（默认）：照旧发常驻"跳过重复"提示，但要拿到回复 message_id
         //   记进 pending 供 /dedup 手动清理；delete_after 旧逻辑保持不变。
         let auto_dedup = state.dedup_store.is_auto(chat_id);
-        let reply_text = message_policy::notify_skipped_duplicate(&meta.name);
+        let reply_text = notify::policy::render_skipped_duplicate(&meta.name);
         let client = state.bot_api_client.clone();
         let base = state.config.base.clone();
         let dedup_store = state.dedup_store.clone();
@@ -239,7 +239,7 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
                 //   拿到 message_id 记入 pending 供手动 /dedup 清理（既有可见行为不变）。
                 // 策略 TTL=0 时沿用既有语义：该类型回复不发送（也不记 pending），
                 //   但仍执行下面的 delete_after 逻辑（与原路径一致）。
-                let skip_reply = local_download_telegram_files::message_policy::MessagePolicy::global()
+                let skip_reply = MessagePolicy::global()
                     .should_skip_status_reply(StatusReplyKind::SkippedDuplicate);
                 if skip_reply {
                     tracing::info!("跳过重复回复按策略关闭，不发送、不记 pending");
@@ -261,7 +261,7 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
                 // 跳过重复消息时是否删原消息：delete_after 总开关 + 策略 skipped_duplicate 决定。
                 // 需求意图：默认 false 不改既有行为。
                 if delete_after
-                    && local_download_telegram_files::message_policy::MessagePolicy::global()
+                    && MessagePolicy::global()
                         .delete_original(StatusReplyKind::SkippedDuplicate)
                 {
                     match api::delete_message(&client, &base, chat_id, message_id).await {
@@ -279,7 +279,23 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
     }
     // 收到并占用任务：回执"已读取消息"（仅表示收到该消息，不代表已进入下载）；
     // 真正的"已添加下载"由 tasks.rs 的 spawn_task 在任务启动时回执。
-    spawn_status_reply(state, chat_id, message_id, message_policy::notify_read_message(&meta.name), StatusReplyKind::Read);
+    {
+        let read_client = state.bot_api_client.clone();
+        let read_base = state.config.base.clone();
+        let read_name = meta.name.clone();
+        tokio::spawn(async move {
+            let sender = NotifySender {
+                client: &read_client,
+                base: &read_base,
+                chat_id,
+                reply_to: Some(message_id),
+            };
+            let payload = NotifyPayload { file_name: read_name };
+            if let Err(err) = notify::emit_notify(NotifyEvent::Read, &sender, &payload).await {
+                tracing::warn!(error = %err, "发送已读取消息通知失败");
+            }
+        });
+    }
     tasks::spawn_task(
         state.bot_api_client.clone(),
         state.resolver_client.clone(),

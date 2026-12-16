@@ -3,7 +3,7 @@
 // 思路：每个方法对应一个 Bot API 端点，统一用 rustls 的 reqwest client，统一解析 ok 字段与错误体。
 
 use anyhow::{anyhow, Context, Result};
-use crate::message_policy::{MessagePolicy, StatusReplyKind};
+use crate::notify::{MessagePolicy, StatusReplyKind};
 use crate::pending_deletes::{now_unix_secs, PendingDelete, PendingDeleteStore};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -239,10 +239,7 @@ pub async fn send_ephemeral_status(
     let message_id = send_message(client, base, chat_id, text, reply_to).await?;
     // 失败/跳过重复的回复保留供事后查看：硬编码常驻，不读配置、不登记待删、不 spawn 删除任务。
     // 需求意图：这两类回复是排查依据，用户要求留在群里；其余 kind 的 30s 自毁行为完全不变。
-    if matches!(
-        kind,
-        StatusReplyKind::Failed | StatusReplyKind::SkippedDuplicate
-    ) {
+    if matches!(kind, StatusReplyKind::SkippedDuplicate) {
         return Ok(());
     }
     let store = PendingDeleteStore::global();
@@ -257,6 +254,37 @@ pub async fn send_ephemeral_status(
         chat_id,
         message_id,
         std::time::Duration::from_secs(ttl_secs as u64),
+    );
+    Ok(())
+}
+
+// 按显式 TTL 发一条状态消息：ttl_secs=0 表示常驻不删（区别于"不发送"）。
+// 需求：通知注册表要按类型决定投递策略，TTL 不再从 StatusReplyKind 查表，
+//       故开这条显式 TTL 的路径；复用既有的 pending_deletes 登记 + 定时删除机制。
+pub async fn send_status_with_ttl(
+    client: &reqwest::Client,
+    base: &str,
+    chat_id: i64,
+    reply_to: Option<i64>,
+    text: &str,
+    ttl_secs: u64,
+) -> Result<()> {
+    let message_id = send_message(client, base, chat_id, text, reply_to).await?;
+    if ttl_secs == 0 {
+        return Ok(());
+    }
+    let store = PendingDeleteStore::global();
+    let delete_at = now_unix_secs() + ttl_secs as i64;
+    if let Err(err) = store.add(PendingDelete { chat_id, message_id, delete_at }) {
+        tracing::warn!(message_id, error = %err, "登记待删状态回复失败");
+    }
+    spawn_ephemeral_delete(
+        client,
+        base,
+        store,
+        chat_id,
+        message_id,
+        std::time::Duration::from_secs(ttl_secs),
     );
     Ok(())
 }

@@ -11,7 +11,7 @@ pub mod error_policy;
 pub mod inbox;
 pub mod large_file;
 pub mod message;
-pub mod message_policy;
+pub mod notify;
 pub mod model;
 pub mod pending_deletes;
 pub mod redact;
