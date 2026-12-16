@@ -42,7 +42,13 @@ pub fn extract_file_meta(message: &Value) -> Option<FileMeta> {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| {
-                format!("{}_{}", kind, &file_unique_id[..file_unique_id.len().min(12)])
+                // Telegram photo 消息没有 file_name，且内容固定是 JPEG；
+                // fallback 名字补 .jpg 后缀，避免下载文件在文件管理器里显示为"未知类型"。
+                if kind == "photo" {
+                    format!("{}_{}.jpg", kind, &file_unique_id[..file_unique_id.len().min(12)])
+                } else {
+                    format!("{}_{}", kind, &file_unique_id[..file_unique_id.len().min(12)])
+                }
             });
         // Bot API 视角的文件大小：视频/文档节点里有 file_size，photo 没有。
         // 需求：客户端显示的压缩版大小可能远小于服务器端原文件，记录它以解释 too big。

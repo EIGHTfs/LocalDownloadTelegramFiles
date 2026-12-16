@@ -231,3 +231,13 @@ fn path_for_message_avoids_occupied_path_from_other_task() {
     assert_eq!(path.file_name().unwrap().to_str().unwrap(), "mod_UID12345.zip");
 }
 
+#[test]
+fn photo_fallback_name_has_jpg_extension() {
+    let msg = serde_json::json!({
+        "photo": [{"file_id": "F", "file_unique_id": "AQADQtIxGxiCAAFX", "file_size": 100}],
+        "chat": {"id": -100, "title": "群"}
+    });
+    let meta = extract_file_meta(&msg).unwrap();
+    assert_eq!(meta.name, "photo_AQADQtIxGxiC.jpg");
+}
+
