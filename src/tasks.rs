@@ -5,6 +5,12 @@
 
 use local_download_telegram_files::message_policy::{MessagePolicy, StatusReplyKind};
 use local_download_telegram_files::{api, config::{Config, ResolverSite}, dedup, large_file, message_policy};
+use std::time::Duration;
+
+// spawn 内原地重试次数：失败任务不立刻出队掉到 ticker 队尾，而是在本 task 内退避重试。
+// 需求：失败任务继续占 task 槽（不占下载 permit），避免被新任务系统性挤到最后。
+const INLINE_RETRY_ATTEMPTS: u32 = 2;
+const INLINE_RETRY_DELAY: Duration = Duration::from_secs(10);
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -118,34 +124,56 @@ async fn process_task(
             }
         },
     };
-    let outcome = match large_file::download(
-        client,
-        resolver_client,
-        &config.base,
-        &task.file_id,
-        &task.file_unique_id,
-        task.message_id,
-        task.size,
-        config.bot_api_max_download_mb,
-        &chat_username,
-        resolver_sites,
-        health,
-        coordinator,
-        &config.download_dir,
-        save_path,
-        resume,
-    )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(err) => {
-            tracing::error!(error = %err, "下载流程异常");
-            large_file::DownloadOutcome::NeedsManual {
-                url: (!chat_username.is_empty())
-                    .then(|| format!("https://t.me/{}/{}", chat_username, task.message_id)),
-                reason: err.to_string(),
+    // 失败不出队：在本 task 内原地退避重试，重试期间保持锁（ticker 不会重复投递），
+    // 每次失败都把 retry_at 落盘作崩溃兜底；退出时才释放锁交 ticker。
+    let mut attempt = 0u32;
+    let mut current_resume = resume;
+    let outcome = loop {
+        let result = large_file::download(
+            client,
+            resolver_client,
+            &config.base,
+            &task.file_id,
+            &task.file_unique_id,
+            task.message_id,
+            task.size,
+            config.bot_api_max_download_mb,
+            &chat_username,
+            resolver_sites,
+            health,
+            coordinator,
+            &config.download_dir,
+            save_path,
+            current_resume,
+        )
+        .await;
+        let failure_reason = match result {
+            Ok(large_file::DownloadOutcome::Downloaded(size)) => {
+                break large_file::DownloadOutcome::Downloaded(size)
             }
+            Ok(large_file::DownloadOutcome::NeedsManual { url, reason }) => {
+                // 已解析失败：保留 url/reason 供最后兜底
+                (url, reason)
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "下载流程异常");
+                (None, err.to_string())
+            }
+        };
+        attempt += 1;
+        if attempt > INLINE_RETRY_ATTEMPTS {
+            // 重试耗尽：返回最后一次失败，由下面 mark_failed 释放锁交给 ticker。
+            break large_file::DownloadOutcome::NeedsManual {
+                url: failure_reason.0,
+                reason: failure_reason.1,
+            };
         }
+        // 保持锁 + 落盘 retry_at 兜底；不释放锁 → ticker 不会重复投递。
+        coordinator.set_retry_at(&task.file_unique_id, INLINE_RETRY_DELAY.as_secs() as i64);
+        tracing::warn!(attempt, reason = %failure_reason.1, "下载失败，task 内原地重试（保持锁）");
+        tokio::time::sleep(INLINE_RETRY_DELAY).await;
+        // 重试时从 .part 断点续传（第一次可能不是 resume）。
+        current_resume = true;
     };
     match outcome {
         large_file::DownloadOutcome::Downloaded(size) => {

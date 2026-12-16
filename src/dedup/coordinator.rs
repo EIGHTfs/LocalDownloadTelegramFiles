@@ -194,16 +194,25 @@ impl DownloadCoordinator {
     //       状态表是唯一任务清单，失败后必须留着，重启 recoverable_tasks 才能扫到并续传。
     // .part 与直链缓存同时保留，续传从断点接。
     pub fn mark_failed(&self, uid: &str) {
-        // 不删 pending——保留完整任务上下文供恢复；设下次重试时间（退避），
-        // 由后台 tick / 启动恢复在到期后重新投递。
+        self.mark_failed_with_delay(uid, FAIL_RETRY_DELAY_SECS);
+    }
+
+    // 可指定退避秒数：生产走上面的默认常量，测试用短退避验证恢复链路。
+    pub fn mark_failed_with_delay(&self, uid: &str, delay_secs: i64) {
+        self.set_retry_at(uid, delay_secs);
+        self.release_lock(uid);
+    }
+
+    // 只更新 retry_at 并落盘，不释放锁：spawn 内原地重试时用，
+    // 保证后台 ticker 看不到"锁已失效"，不会重复投递同一任务。
+    pub fn set_retry_at(&self, uid: &str, delay_secs: i64) {
         {
             let mut pending = self.pending.lock().unwrap_or_else(|err| err.into_inner());
             if let Some(task) = pending.get_mut(uid) {
-                task.retry_at = now_unix_secs() + FAIL_RETRY_DELAY_SECS;
+                task.retry_at = now_unix_secs() + delay_secs;
             }
         }
         self.flush();
-        self.release_lock(uid);
     }
 
     // 到期可重试的任务（pending 里锁已失效且 retry_at <= now）。
@@ -280,3 +289,56 @@ pub fn scan_part_files(download_dir: &Path) -> Vec<PathBuf> {
 // ============================================================
 // 单元测试：状态机与锁的纯逻辑。
 // ============================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dedup::PendingTask;
+
+    fn temp_coordinator(tag: &str) -> (DownloadCoordinator, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tg-dedup-lock-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (DownloadCoordinator::new(&dir), dir)
+    }
+
+    fn task(uid: &str) -> PendingTask {
+        PendingTask {
+            file_id: "F".to_string(),
+            file_unique_id: uid.to_string(),
+            chat_id: -100,
+            message_id: 1,
+            name: "a.zip".to_string(),
+            save_path: "/tmp/a.zip".to_string(),
+            chat_username: None,
+            size: None,
+            retry_at: 0,
+        }
+    }
+
+    #[test]
+    fn set_retry_at_keeps_lock_but_mark_failed_releases() {
+        let (coordinator, dir) = temp_coordinator("retry");
+        let task = task("UID_RETRY");
+        let (acquired, _) = coordinator.try_acquire(&task);
+        assert!(acquired);
+        assert!(coordinator.lock_alive("UID_RETRY"));
+
+        // 原地重试：只更新 retry_at，不释放锁（ticker 不会重复投递）。
+        coordinator.set_retry_at("UID_RETRY", 10);
+        assert!(coordinator.lock_alive("UID_RETRY"), "原地重试期间锁必须保持");
+        let retry_at = coordinator
+            .pending
+            .lock()
+            .unwrap()
+            .get("UID_RETRY")
+            .unwrap()
+            .retry_at;
+        assert!(retry_at > now_unix_secs(), "retry_at 应设到未来");
+
+        // 重试耗尽：mark_failed 释放锁，交 ticker。
+        coordinator.mark_failed("UID_RETRY");
+        assert!(!coordinator.lock_alive("UID_RETRY"), "mark_failed 必须释放锁");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

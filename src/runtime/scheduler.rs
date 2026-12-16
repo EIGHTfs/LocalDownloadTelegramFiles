@@ -101,6 +101,13 @@ pub fn recover_dedup(state: &AppState) {
 // 需求：失败的任务（mark_failed 保留 pending + retry_at 退避）不能靠"下次转发/重启"才恢复；
 //       独立的内部调度器保证没有新消息时也能继续重试。
 pub fn spawn_retry_ticker(state: &AppState) {
+    spawn_retry_ticker_with_interval(state, Duration::from_secs(DEFAULT_RETRY_TICKER_INTERVAL_SECS));
+}
+
+const DEFAULT_RETRY_TICKER_INTERVAL_SECS: u64 = 5;
+
+// 可指定 tick 间隔：生产走默认 5s，测试用短间隔验证恢复链路。
+pub fn spawn_retry_ticker_with_interval(state: &AppState, interval: Duration) {
     let client = state.client.clone();
     let resolver_client = state.resolver_client.clone();
     let config = state.config.clone();
@@ -108,8 +115,7 @@ pub fn spawn_retry_ticker(state: &AppState) {
     let health = state.health.clone();
     let coordinator = state.coordinator.clone();
     tokio::spawn(async move {
-        // 30s→5s：失败任务退避 10s 后最多再等 5s 就被重新投递，避免长时间排队到最后。
-        let mut ticker = tokio::time::interval(Duration::from_secs(5));
+        let mut ticker = tokio::time::interval(interval);
         loop {
             ticker.tick().await;
             let now = std::time::SystemTime::now()
