@@ -32,7 +32,9 @@ pub struct PendingTask {
 }
 
 // 失败任务的下次重试退避（秒）：避免失败后无间隔反复撞站点。
-const FAIL_RETRY_DELAY_SECS: i64 = 60;
+// 需求：失败任务不能被退避拖到所有新任务之后（实测 60s+30s ticker 导致 17 分钟后才重试），
+//       缩到 10s，让失败任务在站点冷却窗口过后尽快回到队列。
+const FAIL_RETRY_DELAY_SECS: i64 = 10;
 
 // 状态文件路径：下载目录下的 state.json（tasks 分节）。
 pub(crate) fn state_file(download_dir: &Path) -> PathBuf {

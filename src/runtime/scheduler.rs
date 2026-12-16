@@ -108,7 +108,8 @@ pub fn spawn_retry_ticker(state: &AppState) {
     let health = state.health.clone();
     let coordinator = state.coordinator.clone();
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        // 30s→5s：失败任务退避 10s 后最多再等 5s 就被重新投递，避免长时间排队到最后。
+        let mut ticker = tokio::time::interval(Duration::from_secs(5));
         loop {
             ticker.tick().await;
             let now = std::time::SystemTime::now()
