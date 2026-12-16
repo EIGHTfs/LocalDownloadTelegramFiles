@@ -161,9 +161,6 @@ pub async fn download(
                 //       等冷却、标记，全程持锁。若在锁外 pick，多个并发任务会读到同一份过期状态，
                 //       都选中同一站且都认为"不用等"，导致连续请求同一站、冷却/轮转全部失效。
                 // 注意：只在调用解析站时持锁，缓存命中与直链下载不占锁（下载可并行）。
-                // 换站优先：某站直链不支持 Range（curl 33）时不在此站清 .part 重下，
-                // 而是换下一站重新解析；全站都 33 才清 .part 从头再跑一轮（最多两轮，防死循环）。
-                let mut saw_range_unsupported = false;
                 for _round in 0..2 {
                 for _ in 0..resolver_sites.len() {
                     let direct = {
@@ -320,23 +317,14 @@ pub async fn download(
                             // 按 Action 决定降权时长与是否换站；InvalidLink 不降权（换站无用）。
                             // 失败日志已由 download_via_curl_blocking 统一输出，这里只做分类与降权业务。
                             let text = error_text;
-                            let (kind, action) = error_policy::handle(&text);
-                            if kind == error_policy::ErrorKind::RangeUnsupported {
-                                saw_range_unsupported = true;
-                                tracing::warn!(site = %base, "直链不支持 Range，换站重试（不清 .part）");
-                            }
+                            let (_kind, action) = error_policy::handle(&text);
                             apply_action(health, &base, action);
                         }
                     }
                 }
-                // 一轮下来若曾遇到"直链不支持 Range"，说明各站直链大多不支持续传：
-                // 清掉 .part，从头再跑一轮（这次 -C - 不会带 Range，不会再 33）。
-                if saw_range_unsupported {
-                    tracing::warn!("各站直链均不支持 Range，清空 .part 从头下载（最后一轮）");
-                    let _ = std::fs::remove_file(&part_path_for(save_path));
-                    saw_range_unsupported = false;
-                    continue;
-                }
+                // 各站都报"真不支持 Range"时不再清 .part 从头下——实测 curl(33) 大多是
+                // 站点 202 排队误报，清 .part 会白丢几个 GB 的进度。保留文件，交 mark_failed
+                // 等下次续传/换站；若确实所有站都不支持 Range，任务会在重试中从头下（但不清用户数据）。
                 break;
                 }
             }

@@ -201,11 +201,18 @@ pub(super) fn curl_download(
             Some(meta) => format!(" [http_code={} size_download={}]", meta.http_code, meta.size_download),
             None => String::new(),
         };
-        // curl(33) = 直链不支持 Range：保留 .part，把错误交上层换站重新解析
-        // （换站优先，全站都失败才清 .part 从头下）。错误工厂据此返回 NoPenalty + 换站。
-        if resume_from_part && curl_error_codes(&stderr).contains(&33) {
-            tracing::warn!(error = %stderr, "直链不支持 Range，交上层换站重新解析");
+        // curl(33) 判定要区分真/假：
+        // 实测 14 次 curl(33) 全是 http_code=202（站点返回排队/限流 JSON，curl 带 -C - 收到非
+        // 206 就误报"不支持 Range"）。这类绝不能当 RANGE_UNSUPPORTED，否则会清掉大 .part 从头下。
+        // 只有 http_code 是 200/206（服务端真返回了字节但拒绝 Range）才算真的不支持 Range。
+        let is_33 = resume_from_part && curl_error_codes(&stderr).contains(&33);
+        let http_code = meta.as_ref().map(|value| value.http_code).unwrap_or(0);
+        if is_33 && (http_code == 200 || http_code == 206 || http_code == 0) {
+            tracing::warn!(http_code, error = %stderr, "直链确认不支持 Range，交上层换站重新解析");
             return Err(anyhow!("curl 下载失败: {}{} [RANGE_UNSUPPORTED]", stderr, meta_note));
+        }
+        if is_33 {
+            tracing::warn!(http_code, error = %stderr, "curl(33) 实为站点排队/限流响应，按普通失败换站（不清 .part）");
         }
 
         // 只重试传输层断流：18=长度不符，56=接收失败；HTTP 5xx/429 立即返回让上层换站。
