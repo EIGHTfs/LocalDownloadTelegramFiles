@@ -24,7 +24,7 @@ pub fn recover(state: &AppState) {
         tracing::debug!(?save_path, "恢复下载任务");
         let recover_chat_id = task.chat_id; // 先取出（task 随后被 move 进 spawn_task）
         tasks::spawn_task(
-            state.client.clone(),
+            state.bot_api_client.clone(),
             state.resolver_client.clone(),
             state.config.clone(),
             state.resolver_store.snapshot(),
@@ -67,7 +67,7 @@ pub fn recover_dedup(state: &AppState) {
         return;
     }
     tracing::info!(count = auto_records.len(), "启动恢复：自动去重待清理记录");
-    let client = state.client.clone();
+    let client = state.bot_api_client.clone();
     let base = state.config.base.clone();
     let store = state.dedup_store.clone();
     tokio::spawn(async move {
@@ -108,7 +108,7 @@ const DEFAULT_RETRY_TICKER_INTERVAL_SECS: u64 = 5;
 
 // 可指定 tick 间隔：生产走默认 5s，测试用短间隔验证恢复链路。
 pub fn spawn_retry_ticker_with_interval(state: &AppState, interval: Duration) {
-    let client = state.client.clone();
+    let client = state.bot_api_client.clone();
     let resolver_client = state.resolver_client.clone();
     let config = state.config.clone();
     let resolver_store_for_ticker = state.resolver_store.clone();

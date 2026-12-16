@@ -13,7 +13,8 @@ use std::sync::Arc;
 // 共享运行时状态：供主循环与并发任务持有。
 // 需求：tokio::spawn 要求 'static，故都用 Arc；内部 Mutex 保证线程安全。
 pub struct AppState {
-    pub client: Arc<reqwest::Client>,
+    // Bot API 请求专用 client：官方端点走代理，自建/第三方端点直连（no_proxy）。
+    pub bot_api_client: Arc<reqwest::Client>,
     // 解析站/直链下载用直连 client（不走代理）。
     pub resolver_client: Arc<reqwest::Client>,
     pub config: Arc<Config>,
@@ -32,7 +33,7 @@ pub struct AppState {
 impl AppState {
     // 构造共享状态。
     pub fn new(
-        client: reqwest::Client,
+        bot_api_client: reqwest::Client,
         resolver_client: reqwest::Client,
         config: Config,
         resolver_store: resolver_store::ResolverStore,
@@ -43,7 +44,7 @@ impl AppState {
         dedup_store: dedup_store::DedupStore,
     ) -> Self {
         Self {
-            client: Arc::new(client),
+            bot_api_client: Arc::new(bot_api_client),
             resolver_client: Arc::new(resolver_client),
             config: Arc::new(config),
             coordinator: Arc::new(coordinator),
@@ -69,9 +70,23 @@ impl AppState {
             builder = builder.proxy(proxy);
             tracing::info!(proxy = %config.proxy_url, "使用代理");
         }
-        let client = builder
-            .build()
-            .map_err(|err| anyhow::anyhow!("构建 HTTP 客户端失败: {}", err))?;
+        // Bot API 端点：官方 api.telegram.org 必须走代理；自建/第三方端点（如 MTProto 兼容网关）
+        // 实测可直连且更稳（代理偶发 TLS EOF），优先直连。用 .no_proxy() 同时屏蔽环境变量代理。
+        let bot_api_client = if api::is_official_telegram_base(&config.base) {
+            let client = builder
+                .build()
+                .map_err(|err| anyhow::anyhow!("构建 HTTP 客户端失败: {}", err))?;
+            tracing::info!("Bot API 使用代理 client（官方端点）");
+            client
+        } else {
+            tracing::info!(base = %config.base, "Bot API 使用直连 client（自建/第三方端点）");
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(config.client_timeout)
+                .connect_timeout(config.client_connect_timeout)
+                .build()
+                .map_err(|err| anyhow::anyhow!("构建 Bot API 直连客户端失败: {}", err))?
+        };
         // 解析站/直链下载走直连：Telegram 需要代理，但解析站经代理节点 IP 会被 Cloudflare
         // 拦成 403（实测免费节点全 403），本机直连解析站可用；.no_proxy() 同时屏蔽环境变量代理。
         let resolver_client = reqwest::Client::builder()
@@ -95,7 +110,7 @@ impl AppState {
         if let Err(err) = dedup_store.load() {
             tracing::warn!(error = %err, "加载去重状态失败，按空态处理");
         }
-        Ok(Self::new(client, resolver_client, config, resolver_store, coordinator, health, switch_store, inbox, dedup_store))
+        Ok(Self::new(bot_api_client, resolver_client, config, resolver_store, coordinator, health, switch_store, inbox, dedup_store))
     }
 }
 

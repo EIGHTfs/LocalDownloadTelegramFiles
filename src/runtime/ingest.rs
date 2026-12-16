@@ -8,7 +8,7 @@ use std::time::Duration;
 
 pub async fn run_loop(state: AppState) {
     // 启动时注册官方命令清单（输入 / 显示用；命令本身仍按白名单/管理员鉴权）。
-    if let Err(err) = api::register_bot_commands(&state.client, &state.config.base).await {
+    if let Err(err) = api::register_bot_commands(&state.bot_api_client, &state.config.base).await {
         tracing::warn!(error = %err, "注册 Telegram 命令清单失败（不影响命令实际处理）");
     }
     // 启动重放：上次进程落盘但没处理完的 update（崩溃/被杀场景）。
@@ -18,7 +18,7 @@ pub async fn run_loop(state: AppState) {
     let mut poll_failed_logged = false;
     loop {
         let updates = match api::get_updates(
-            &state.client,
+            &state.bot_api_client,
             &state.config.base,
             state.inbox.offset(),
             state.config.poll_timeout,

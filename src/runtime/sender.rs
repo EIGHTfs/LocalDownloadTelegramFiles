@@ -19,7 +19,7 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
     if let Some(text) = msg.get("text").and_then(|v| v.as_str()) {
         if text.trim().split_whitespace().next().unwrap_or("").split('@').next().unwrap_or("") == "/help" {
             let help_text = "可用命令：\n/help 查看帮助\n/mychatid 查看当前聊天 ID\n/switch on|off|status 按群开关自动下载\n/dedup 去重清理；on|off|status 自动去重开关\n/reload 热重载解析站配置（管理员）";
-            let client = state.client.clone();
+            let client = state.bot_api_client.clone();
             let base = state.config.base.clone();
             tokio::spawn(async move {
                 if let Err(err) = api::send_ephemeral_status(
@@ -37,7 +37,7 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
         if text.trim().starts_with("/mychatid") {
             let reply = format!("此群 chat_id: {}", chat_id);
             // 注意：命令回复是异步的，但这里句柄需要 tokio runtime；放在 spawn 里执行。
-            let client = state.client.clone();
+            let client = state.bot_api_client.clone();
             let base = state.config.base.clone();
             tokio::spawn(
                 async move {
@@ -65,7 +65,7 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
         let command = first_token.split('@').next().unwrap_or("");
         if command == "/switch" {
             let owned_msg = msg.clone();
-            let client = state.client.clone();
+            let client = state.bot_api_client.clone();
             let base = state.config.base.clone();
             let switch_store = state.switches.clone();
             tokio::spawn(
@@ -90,7 +90,7 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
         let command = first_token.split('@').next().unwrap_or("");
         if command == "/dedup" {
             let owned_msg = msg.clone();
-            let client = state.client.clone();
+            let client = state.bot_api_client.clone();
             let base = state.config.base.clone();
             let dedup_store = state.dedup_store.clone();
             tokio::spawn(
@@ -114,7 +114,7 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
         let command = first_token.split('@').next().unwrap_or("");
         if command == "/reload" {
             let owned_msg = msg.clone();
-            let client = state.client.clone();
+            let client = state.bot_api_client.clone();
             let base = state.config.base.clone();
             let resolver_store = state.resolver_store.clone();
             tokio::spawn(
@@ -196,7 +196,7 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
         //   记进 pending 供 /dedup 手动清理；delete_after 旧逻辑保持不变。
         let auto_dedup = state.dedup_store.is_auto(chat_id);
         let reply_text = message_policy::notify_skipped_duplicate(&meta.name);
-        let client = state.client.clone();
+        let client = state.bot_api_client.clone();
         let base = state.config.base.clone();
         let dedup_store = state.dedup_store.clone();
         let delete_after = state.config.delete_after;
@@ -281,7 +281,7 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
     // 真正的"已添加下载"由 tasks.rs 的 spawn_task 在任务启动时回执。
     spawn_status_reply(state, chat_id, message_id, message_policy::notify_read_message(&meta.name), StatusReplyKind::Added);
     tasks::spawn_task(
-        state.client.clone(),
+        state.bot_api_client.clone(),
         state.resolver_client.clone(),
         state.config.clone(),
         state.resolver_store.snapshot(),
@@ -299,7 +299,7 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
 // 需求：转发文件后立即给用户反馈（已添加/跳过重复/已完成），不用去翻日志。
 // 思路：spawn 异步发送，不阻塞主循环；失败只记日志，不影响下载主流程。
 fn spawn_status_reply(state: &AppState, chat_id: i64, message_id: i64, text: String, kind: StatusReplyKind) {
-    let client = state.client.clone();
+    let client = state.bot_api_client.clone();
     let base = state.config.base.clone();
     tokio::spawn(
         async move {

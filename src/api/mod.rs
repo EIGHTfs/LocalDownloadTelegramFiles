@@ -378,6 +378,12 @@ pub async fn get_updates(
     Ok(parsed.get("result").cloned().unwrap_or(json!([])))
 }
 
+// 判断 Bot API base 是否为官方端点（必须走代理）；自建/第三方端点直连。
+pub fn is_official_telegram_base(base: &str) -> bool {
+    let lower = base.to_ascii_lowercase();
+    lower.contains("api.telegram.org")
+}
+
 // 从 base（形如 <root>/bot<token>）拆出 API 根和 token。
 // 注意：bot token 本身常含 "/bot" 之后又带 "bot" 字样，用 rsplit_once 会拆在 token 内部，
 // 导致 api_root 多出 /bot<token> 一段、file_url 拼错；用 find 取第一个 /bot 才是真正的分隔符。
@@ -447,6 +453,14 @@ pub async fn delete_message(
 #[cfg(test)]
 mod throttle_tests {
     use super::range::*;
+
+    #[test]
+    fn official_base_detection() {
+        assert!(super::is_official_telegram_base("https://api.telegram.org"));
+        assert!(super::is_official_telegram_base("https://API.TELEGRAM.ORG/bot123:abc"));
+        assert!(!super::is_official_telegram_base("https://mtproto-bot.mehrnet.com/v1/2040:hash"));
+        assert!(!super::is_official_telegram_base("http://127.0.0.1:8081"));
+    }
     #[test]
     fn parse_get_file_response_reads_path_and_size() {
         let meta = parse_get_file_response(
