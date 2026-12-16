@@ -254,6 +254,22 @@ pub(super) fn extract_expire_at(direct_url: &str, resolve_body: Option<&str>) ->
             }
         }
     }
+    // 直链把过期时间嵌在路径里（如 dl.telegramdownloader.net/dl/<id>.<unix秒>.<hash>），
+    // 没有 query 参数可读；取路径里的 10 位时间戳段（前后是 '.'）作为过期时刻。
+    let path_part = direct_url.split_once('?').map(|(p, _)| p).unwrap_or(direct_url);
+    for segment in path_part.rsplit('/') {
+        for part in segment.split('.') {
+            if part.len() == 10 && part.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(seconds) = part.parse::<i64>() {
+                    // 只接受合理的 unix 秒范围（2001..2096），避免把普通数字 ID 误当时间戳；
+                    // 已过期的时间戳也要返回（清理时据此立即删除），所以不比较 now。
+                    if (1_000_000_000..4_000_000_000).contains(&seconds) {
+                        return Some(seconds);
+                    }
+                }
+            }
+        }
+    }
     // 响应 JSON 里的 expires_in：相对秒数，从当前时刻加上它。
     if let Some(body) = resolve_body {
         if let Ok(parsed) = serde_json::from_str::<Value>(body) {
@@ -265,6 +281,12 @@ pub(super) fn extract_expire_at(direct_url: &str, resolve_body: Option<&str>) ->
         }
     }
     None
+}
+
+// 统一的有效过期时间：优先用 URL/响应里的真实时间戳；取不到时以 base_time 为基准
+// 加默认 TTL（2 小时）。state.json 保存直链与 .url 清理共用这一套判定，避免两处不一致。
+pub(super) fn effective_expire_at(direct_url: &str, resolve_body: Option<&str>, base_time: i64) -> i64 {
+    extract_expire_at(direct_url, resolve_body).unwrap_or(base_time + DEFAULT_LINK_TTL_SECS)
 }
 
 // 当前 Unix 秒（与 dedup 的过期判断基准一致，取不到时间时回退 0）。

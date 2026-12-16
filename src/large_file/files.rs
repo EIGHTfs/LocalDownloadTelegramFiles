@@ -2,7 +2,7 @@ use anyhow::{anyhow, Context, Result as AnyResult};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-use super::resolver::{extract_expire_at, now_unix_secs};
+use super::resolver::{effective_expire_at, now_unix_secs};
 
 // 防误判读取文件头的字节数：JSON 排队/错误响应都很短，128 字节足够判定。
 const JSON_SNIFF_BYTES: u64 = 128;
@@ -90,11 +90,12 @@ pub(super) fn direct_url_path(download_dir: &Path, unique_id: &str) -> PathBuf {
     url_dir(download_dir).join(format!("{}.url", unique_id))
 }
 
-// 清理过期直链文件：读每个 .url 的 URL，从 URL 自身时间戳取 expire_at；已过期的删除。
+// 清理过期直链文件：读每个 .url 的 URL，用与 state.json 保存直链相同的 effective_expire_at
+// 判定过期（URL 自身时间戳优先；取不到则按文件 mtime + 默认 TTL）。已过期的删除。
 // 需求：直链有寿命（通常2h），过期链接留着没用还会误导手动续传，写新直链时顺带清理。
 fn cleanup_expired_urls(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let now = now_unix_secs() as i64;
+    let now = now_unix_secs();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("url") {
@@ -102,14 +103,20 @@ fn cleanup_expired_urls(dir: &Path) {
         }
         let Ok(content) = std::fs::read_to_string(&path) else { continue };
         let url = content.trim();
-        // 取不到过期时间的保留（无法判定不删，避免误删有效链接）。
-        if let Some(expire_at) = extract_expire_at(url, None) {
-            if expire_at <= now {
-                if let Err(err) = std::fs::remove_file(&path) {
-                    tracing::warn!(?path, error = %err, "删除过期直链文件失败");
-                } else {
-                    tracing::debug!(?path, "已清理过期直链文件");
-                }
+        // 取不到 URL 时间戳时，以文件写入时刻（mtime）为基准加默认 TTL；
+        // 这与 state.json 保存直链时的 fallback 一致，避免两处判定不同步。
+        let mtime = std::fs::metadata(&path)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(now);
+        let expire_at = effective_expire_at(url, None, mtime);
+        if expire_at <= now {
+            if let Err(err) = std::fs::remove_file(&path) {
+                tracing::warn!(?path, error = %err, "删除过期直链文件失败");
+            } else {
+                tracing::debug!(?path, "已清理过期直链文件");
             }
         }
     }

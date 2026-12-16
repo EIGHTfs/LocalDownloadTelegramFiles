@@ -610,3 +610,43 @@
         let _ = std::fs::remove_file(&out);
     }
 
+    // 路径时间戳（dl.telegramdownloader.net/dl/<id>.<unix秒>.<hash>）也能解析。
+    #[test]
+    fn extract_expire_at_reads_path_timestamp() {
+        let now = now_unix_secs();
+        let secs = now + 7200;
+        let url = format!("https://dl.telegramdownloader.net/dl/abc123.{}.deadbeef", secs);
+        assert_eq!(extract_expire_at(&url, None), Some(secs));
+    }
+
+    // effective_expire_at：URL 无时间戳时用 base_time + 默认 TTL 兜底。
+    #[test]
+    fn effective_expire_at_falls_back_to_base_plus_default_ttl() {
+        let base = 1_700_000_000i64;
+        assert_eq!(
+            effective_expire_at("https://dl.example/file", None, base),
+            base + DEFAULT_LINK_TTL_SECS
+        );
+    }
+
+    // .url 清理：写入新直链时，过期的旧 .url（mtime 超过默认 TTL）会被删掉，新的保留。
+    #[test]
+    fn write_direct_url_file_cleans_expired_url_files() {
+        let root = std::env::temp_dir().join(format!("tg-dl-urlclean-{}-{}", std::process::id(), TEST_URL_FILE_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&root);
+        let url_dir = root.join("url");
+        std::fs::create_dir_all(&url_dir).expect("创建 url 目录失败");
+        let stale = url_dir.join("STALE_UID.url");
+        std::fs::write(&stale, "https://dl.example/file?token=OLD\n").unwrap();
+        // 用无时间戳的 URL + 旧 mtime：清理应依据 mtime + 默认 TTL 判过期。
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(DEFAULT_LINK_TTL_SECS as u64 + 600);
+        let file = std::fs::File::options().write(true).open(&stale).unwrap();
+        file.set_modified(old_time).unwrap();
+        drop(file);
+
+        write_direct_url_file(&root, "NEW_UID", "https://dl.example/file?token=NEW");
+        assert!(!stale.exists(), "过期 .url 应被清理");
+        assert!(url_dir.join("NEW_UID.url").exists(), "新 .url 应存在");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+

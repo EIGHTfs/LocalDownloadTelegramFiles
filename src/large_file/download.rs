@@ -11,9 +11,9 @@ use super::files::{
 };
 use super::health::ResolverHealth;
 use super::resolver::{
-    apply_action, extract_expire_at, manual_link, now_unix_secs, poll_path_from_error,
-    poll_queued_download, resolve_poll_url, resolve_semaphore, resolve_via_site,
-    DEFAULT_LINK_TTL_SECS,
+    apply_action, effective_expire_at, extract_expire_at, manual_link, now_unix_secs,
+    poll_path_from_error, poll_queued_download, resolve_poll_url, resolve_semaphore,
+    resolve_via_site,
 };
 
 // 下载结果：业务层据此决定后续动作，不必知道底层通道。
@@ -220,8 +220,7 @@ pub async fn download(
                     }
                     last_expected_size = expected_size.or(last_expected_size);
 
-                    let expire_at = extract_expire_at(&direct, None)
-                        .unwrap_or_else(|| now_unix_secs() + DEFAULT_LINK_TTL_SECS);
+                    let expire_at = effective_expire_at(&direct, None, now_unix_secs());
                     // "解析出直链"合并进"开始下载尝试"：完整 URL 只在 DEBUG 输出，
                     // 不再每条 INFO 都带（token/签名不进常规日志）。
                     match download_via_curl_blocking(
