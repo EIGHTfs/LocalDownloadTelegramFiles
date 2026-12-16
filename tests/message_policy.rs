@@ -118,3 +118,37 @@ fn zero_ttl_marks_reply_as_skipped() {
     assert!(policy.should_skip_status_reply(StatusReplyKind::Failed));
     assert!(!policy.should_skip_status_reply(StatusReplyKind::Added));
 }
+
+#[test]
+fn read_reply_is_silent_by_default() {
+    let dir = temp_config_dir();
+    let policy = MessagePolicy::load(Some(&dir));
+    // 已读取消息默认静音：与"已添加下载"信息重复，逐条发会刷屏。
+    assert_eq!(policy.status_reply_ttl_secs(StatusReplyKind::Read), 0);
+    assert!(policy.should_skip_status_reply(StatusReplyKind::Read));
+    // 静音不影响删除原消息判定：已读取不参与删除。
+    assert!(!policy.delete_original(StatusReplyKind::Read));
+}
+
+#[test]
+fn read_reply_can_be_enabled_by_config() {
+    let dir = temp_config_dir();
+    std::fs::write(
+        dir.join("message_policy.json"),
+        r#"{"status_reply_ttl_secs": {"read": 20}}"#,
+    )
+    .expect("写配置失败");
+    let policy = MessagePolicy::load(Some(&dir));
+    assert_eq!(policy.status_reply_ttl_secs(StatusReplyKind::Read), 20);
+    assert!(!policy.should_skip_status_reply(StatusReplyKind::Read));
+    // 旧配置里没有 read 字段时回退默认 0（静音），不因字段缺失而误发。
+    let dir2 = temp_config_dir();
+    std::fs::write(
+        dir2.join("message_policy.json"),
+        r#"{"status_reply_ttl_secs": {"added": 10}}"#,
+    )
+    .expect("写配置失败");
+    let policy2 = MessagePolicy::load(Some(&dir2));
+    assert_eq!(policy2.status_reply_ttl_secs(StatusReplyKind::Read), 0);
+}
+

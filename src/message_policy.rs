@@ -13,6 +13,9 @@ const MESSAGE_POLICY_FILE_NAME: &str = "message_policy.json";
 // 需求意图：TTL 按类型配置（例如失败回复 0 秒=不发送），所以必须先有稳定枚举再做查表。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusReplyKind {
+    // 收到消息并占用任务时的"已读取消息"回执：与 Added（真正开始下载）语义不同，
+    // 默认静音（TTL=0），避免每个文件都发一条；需要时可在 message_policy.json 打开。
+    Read,
     Added,
     Completed,
     Failed,
@@ -49,6 +52,8 @@ impl Default for DeleteOriginalPolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct StatusReplyPolicy {
+    // "已读取消息"默认 0（不发）：它与"已添加下载"信息重复，逐条发会刷屏。
+    pub read: i64,
     pub added: i64,
     pub completed: i64,
     pub failed: i64,
@@ -60,6 +65,7 @@ pub struct StatusReplyPolicy {
 impl Default for StatusReplyPolicy {
     fn default() -> Self {
         Self {
+            read: 0,
             added: 30,
             completed: 30,
             failed: 30,
@@ -126,6 +132,7 @@ impl MessagePolicy {
     // 按 kind 取状态回复 TTL；负数按 0 处理（0=不发送），避免非法配置造成长期残留消息。
     pub fn status_reply_ttl_secs(&self, kind: StatusReplyKind) -> i64 {
         let ttl = match kind {
+            StatusReplyKind::Read => self.status_reply_ttl_secs.read,
             StatusReplyKind::Added => self.status_reply_ttl_secs.added,
             StatusReplyKind::Completed => self.status_reply_ttl_secs.completed,
             StatusReplyKind::Failed => self.status_reply_ttl_secs.failed,
@@ -144,6 +151,8 @@ impl MessagePolicy {
     // 按结果类型查"是否删原消息"策略。
     pub fn delete_original(&self, kind: StatusReplyKind) -> bool {
         match kind {
+            // 已读取消息不涉及删除原消息（任务刚开始，原消息要留着）。
+            StatusReplyKind::Read => false,
             StatusReplyKind::Added | StatusReplyKind::Completed => self.delete_original.downloaded,
             StatusReplyKind::Failed => self.delete_original.failed,
             StatusReplyKind::SkippedDuplicate => self.delete_original.skipped_duplicate,

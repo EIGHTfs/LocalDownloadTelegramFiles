@@ -279,7 +279,7 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
     }
     // 收到并占用任务：回执"已读取消息"（仅表示收到该消息，不代表已进入下载）；
     // 真正的"已添加下载"由 tasks.rs 的 spawn_task 在任务启动时回执。
-    spawn_status_reply(state, chat_id, message_id, message_policy::notify_read_message(&meta.name), StatusReplyKind::Added);
+    spawn_status_reply(state, chat_id, message_id, message_policy::notify_read_message(&meta.name), StatusReplyKind::Read);
     tasks::spawn_task(
         state.bot_api_client.clone(),
         state.resolver_client.clone(),
