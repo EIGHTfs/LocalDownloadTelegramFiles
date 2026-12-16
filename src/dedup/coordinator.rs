@@ -114,8 +114,19 @@ impl DownloadCoordinator {
     // 列出 pending 任务的目标保存路径（不含 .part）：供 .part 兜底扫描区分
     // "有状态记录的续传任务" 与 "真的孤立半成品"。
     pub fn pending_save_paths(&self) -> Vec<String> {
+        self.pending_save_path_entries()
+            .into_iter()
+            .map(|(_uid, path)| path)
+            .collect()
+    }
+
+    // 带 uid 的 pending 目标路径：调用方可排除自己 uid 的记录（重试/恢复不给自己加后缀）。
+    pub fn pending_save_path_entries(&self) -> Vec<(String, String)> {
         let pending = self.pending.lock().ok().map(|p| p.clone()).unwrap_or_default();
-        pending.values().map(|task| task.save_path.clone()).collect()
+        pending
+            .values()
+            .map(|task| (task.file_unique_id.clone(), task.save_path.clone()))
+            .collect()
     }
 
     // 启动时取出所有未完成、且锁无效（进程崩溃残留）的任务，供自动恢复。

@@ -383,15 +383,17 @@ pub async fn get_updates(
 // 导致 api_root 多出 /bot<token> 一段、file_url 拼错；用 find 取第一个 /bot 才是真正的分隔符。
 
 pub async fn register_bot_commands(client: &reqwest::Client, base: &str) -> Result<()> {
-    let commands = json!([
+    // Bot API 要求 setMyCommands 的 body 是对象 { "commands": [...] }，
+    // 裸数组会被静默接受（ok:true）却不注册任何命令，导致 / 菜单始终为空。
+    let body = json!({ "commands": [
         { "command": "help", "description": "查看可用命令" },
         { "command": "mychatid", "description": "查看当前聊天的 ID" },
         { "command": "switch", "description": "按群开关自动下载：on / off / status" },
         { "command": "dedup", "description": "去重清理；on / off / status" },
         { "command": "reload", "description": "热重载解析站配置（管理员）" }
-    ]);
+    ]});
     let url = format!("{}/setMyCommands", base);
-    telegram_post(client, &url, &commands, "setMyCommands", 0).await?;
+    telegram_post(client, &url, &body, "setMyCommands", 0).await?;
     tracing::info!(count = 5, "已注册 Telegram 命令清单");
     Ok(())
 }

@@ -160,6 +160,14 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
         "收到文件消息"
     );
 
+    // 已占用路径 = 其它 pending 任务的 save_path（排除同一 uid 的旧记录，避免把自己挤到后缀）。
+    let occupied: Vec<String> = state
+        .coordinator
+        .pending_save_path_entries()
+        .into_iter()
+        .filter(|(uid, _path)| uid != &meta.file_unique_id)
+        .map(|(_uid, path)| path)
+        .collect();
     let save_path = message::path_for_message(
         &state.config.download_dir,
         msg,
@@ -167,6 +175,7 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
         &meta.file_unique_id,
         state.config.group_by_source,
         &state.config.dir_template,
+        &occupied,
     );
     let task = dedup::PendingTask {
         file_id: meta.file_id.clone(),

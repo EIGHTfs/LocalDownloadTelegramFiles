@@ -219,6 +219,7 @@ pub fn path_for_message(
     file_unique_id: &str,
     group_by_source: bool,
     dir_template: &str,
+    occupied_paths: &[String],
 ) -> PathBuf {
     let safe_name = sanitize_filename(raw_name);
     let base_name = if safe_name.is_empty() {
@@ -245,8 +246,12 @@ pub fn path_for_message(
     };
 
     let direct = target_dir.join(&base_name);
-    // 目标不存在就直接沿用原名；已存在（例如历史遗留的同名文件）才加指纹后缀区分。
-    if !direct.exists() {
+    // 目标不存在且未被其它任务占用才用原名。
+    // 需求：并发下载两个不同 uid 的同名文件时，两者都在落盘前走到这里，
+    //       只看 direct.exists() 会都拿到原名、共用同一个 .part 互相覆盖。
+    //       已登记在 coordinator pending 里的 save_path 也算"占用"。
+    let direct_key = direct.to_string_lossy().to_string();
+    if !direct.exists() && !occupied_paths.iter().any(|path| path == &direct_key) {
         return direct;
     }
     // 提取主文件名与扩展名，在中间插入指纹后缀，如 BAmod重置.rar -> BAmod重置_<uid>.rar。

@@ -175,7 +175,7 @@ fn render_source_dir_empty_uses_chat_id() {
 #[test]
 fn path_for_message_without_grouping_is_flat() {
     let root = temp_root("flat");
-    let path = path_for_message(&root, &document_message("mod.zip", "U"), "mod.zip", "U", false, "{name}");
+    let path = path_for_message(&root, &document_message("mod.zip", "U"), "mod.zip", "U", false, "{name}", &[]);
     assert_eq!(path, root.join("mod.zip"));
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -189,7 +189,7 @@ fn path_for_message_with_grouping_creates_source_subdir() {
         "forward_origin": { "type": "chat", "sender_chat": { "id": -200, "title": "源群" } },
         "document": { "file_id": "F", "file_unique_id": "U", "file_name": "mod.zip" }
     });
-    let path = path_for_message(&root, &msg, "mod.zip", "U", true, "{name}-{id}");
+    let path = path_for_message(&root, &msg, "mod.zip", "U", true, "{name}-{id}", &[]);
     assert_eq!(path, root.join("源群--200").join("mod.zip"));
     assert!(path.parent().unwrap().is_dir(), "来源子目录应被创建");
     std::fs::remove_dir_all(root).unwrap();
@@ -199,7 +199,7 @@ fn path_for_message_with_grouping_creates_source_subdir() {
 #[test]
 fn path_for_message_sanitizes_file_name() {
     let root = temp_root("sanitize");
-    let path = path_for_message(&root, &document_message("a/b.zip", "U"), "a/b.zip", "U", false, "{name}");
+    let path = path_for_message(&root, &document_message("a/b.zip", "U"), "a/b.zip", "U", false, "{name}", &[]);
     assert_eq!(path, root.join("a_b.zip"));
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -209,7 +209,25 @@ fn path_for_message_sanitizes_file_name() {
 fn path_for_message_conflict_gets_unique_suffix() {
     let root = temp_root("conflict");
     std::fs::write(root.join("mod.zip"), b"old").unwrap();
-    let path = path_for_message(&root, &document_message("mod.zip", "UID12345678"), "mod.zip", "UID12345678", false, "{name}");
+    let path = path_for_message(&root, &document_message("mod.zip", "UID12345678"), "mod.zip", "UID12345678", false, "{name}", &[]);
     assert_eq!(path, root.join("mod_UID12345.zip"));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn path_for_message_avoids_occupied_path_from_other_task() {
+    let root = temp_root("occupied");
+    let occupied = vec![root.join("mod.zip").to_string_lossy().to_string()];
+    // 目标磁盘上还不存在，但已被另一个任务的 pending 占用 → 必须加 uid 后缀。
+    let path = path_for_message(
+        &root,
+        &document_message("mod.zip", "UID12345678"),
+        "mod.zip",
+        "UID12345678",
+        false,
+        "{name}",
+        &occupied,
+    );
+    assert_eq!(path.file_name().unwrap().to_str().unwrap(), "mod_UID12345.zip");
+}
+
