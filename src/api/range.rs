@@ -94,14 +94,22 @@ pub(crate) fn parse_get_file_response(text: &str) -> Result<FileMeta> {
 }
 
 // 解析 Content-Range 头为 (起始, 结束, 总大小)，如 "bytes 100-499/500"。
+// 解析 Content-Range。兼容非标准写法：
+//  - 标准 206: "bytes 100-499/500"
+//  - 标准 416: "bytes */500"（range 为 "*"，起点未知）
+//  - 第三方网关实测: "bytes 1000000-*/*"（end 与 total 均为 "*"，只给出起点）
+// end/total 为 "*" 时返回 0（调用方把 total==0 当作"未知，跳过总大小比对"）。
 pub(crate) fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
     let value = value.trim();
     let body = value.strip_prefix("bytes ").or_else(|| value.strip_prefix("bytes="))?;
     let (range, total) = body.split_once('/')?;
+    let total = if total == "*" { 0 } else { total.parse().ok()? };
+    if range.trim() == "*" {
+        return Some((0, 0, total));
+    }
     let (start, end) = range.split_once('-')?;
     let start = start.parse().ok()?;
-    let end = end.parse().ok()?;
-    let total = if total == "*" { 0 } else { total.parse().ok()? };
+    let end = if end == "*" { 0 } else { end.parse().ok()? };
     Some((start, end, total))
 }
 

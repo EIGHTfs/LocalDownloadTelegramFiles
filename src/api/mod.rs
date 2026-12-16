@@ -480,6 +480,10 @@ mod throttle_tests {
         assert_eq!(parse_content_range("bytes 100-499/500"), Some((100, 499, 500)));
         assert_eq!(parse_content_range("bytes=0-1023/2048"), Some((0, 1023, 2048)));
         assert_eq!(parse_content_range("bytes 0-99/*"), Some((0, 99, 0)));
+        // 第三方网关实测的非标准写法：end 与 total 都是 *（只给起点）
+        assert_eq!(parse_content_range("bytes 1000000-*/*"), Some((1000000, 0, 0)));
+        // 标准 416 写法：起点未知
+        assert_eq!(parse_content_range("bytes */500"), Some((0, 0, 500)));
         assert_eq!(parse_content_range("garbage"), None);
     }
 

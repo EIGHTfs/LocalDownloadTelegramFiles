@@ -241,8 +241,8 @@ pub async fn download_file(
 
         // 403/404/410：链接失效，重新 getFile 后再试（本循环下一轮就是重新 getFile）。
         if matches!(status_code, 403 | 404 | 410) {
-            tracing::warn!(attempt, inner_attempt, http_status = status_code, error_class = "link_dead", "文件端点链接失效，重新 getFile 重试");
-            let _ = tokio::fs::remove_file(&part_path).await;
+            // 链接失效只说明 file_path 过期，已下载的 .part 字节仍有效，不能清掉（清掉等于丢进度）。
+            tracing::warn!(attempt, inner_attempt, http_status = status_code, error_class = "link_dead", "文件端点链接失效，保留 .part 重新 getFile 重试");
             if inner_attempt < MAX_ATTEMPTS { tokio::time::sleep(Duration::from_secs(1)).await; continue; }
             return Err(anyhow!("下载文件返回 HTTP {}（链接失效）", status_code));
         }
@@ -649,6 +649,30 @@ mod download_e2e_tests {
         let log = server.log.lock().unwrap();
         assert_eq!(log.file_requests.len(), 1);
         assert_eq!(log.file_requests[0].as_deref(), Some("bytes=400-"));
+    }
+
+    #[tokio::test]
+    async fn e2e_206_star_content_range_resumes() {
+        // 第三方网关实测返回 "bytes <start>-*/*"（end/total 都是 *）：
+        // 必须按续传处理，不能因"Content-Range 无法解析"清空 .part 从头下。
+        let content: Vec<u8> = (0..1000).map(|i| (i % 251) as u8).collect();
+        let save = temp_dir("star-range").join("out.bin");
+        std::fs::write(part_path_for(&save), &content[..400]).unwrap();
+        let server = MockServer::start(
+            content.clone(),
+            vec![MockResponse {
+                status: 206,
+                body: content.clone(),
+                declare_len: None,
+                forced_range_header: Some("bytes 400-*/*".to_string()),
+            }],
+        )
+        .await;
+        let size = download_file(&test_client(), &server.base, "FID", &save, 1).await.unwrap();
+        assert_eq!(size, content.len());
+        assert_eq!(std::fs::read(&save).unwrap(), content);
+        let log = server.log.lock().unwrap();
+        assert_eq!(log.file_requests.len(), 1, "应一次续传成功，不应清 .part 重下");
     }
 
     #[tokio::test]
