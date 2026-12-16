@@ -3,7 +3,7 @@
 //           每个用例用独立临时目录，不污染运行时 config/message_policy.json。
 // 生命周期通知与重复跳过提示已由 notify 注册表接管，测试见 src/notify/mod.rs。
 
-use local_download_telegram_files::notify::policy::{MessagePolicy, StatusReplyKind};
+use local_download_telegram_files::notify::policy::{DeliveryConfig, MessagePolicy, StatusReplyKind};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -99,4 +99,29 @@ fn zero_ttl_marks_reply_as_skipped() {
     let policy = MessagePolicy::load(Some(&dir));
     assert!(policy.should_skip_status_reply(StatusReplyKind::SwitchCommand));
     assert!(!policy.should_skip_status_reply(StatusReplyKind::DedupNotice));
+}
+
+#[test]
+fn notify_override_parses_from_json_file() {
+    let dir = temp_config_dir();
+    fs::write(
+        dir.join("message_policy.json"),
+        r#"{
+          "notify": {
+            "read": {"delivery": {"immediate": {"ttl_secs": 20}}},
+            "queued": {"delivery": {"batch": {"window_secs": 5, "max_items": 3, "ttl_secs": 15}}},
+            "duplicate": {"delivery": "silent"}
+          }
+        }"#,
+    )
+    .expect("写配置失败");
+    let policy = MessagePolicy::load(Some(&dir));
+    let read = policy.notify.get("read").expect("read 覆盖应存在");
+    assert_eq!(read.delivery, Some(DeliveryConfig::Immediate { ttl_secs: 20 }));
+    let queued = policy.notify.get("queued").expect("queued 覆盖应存在");
+    assert_eq!(
+        queued.delivery,
+        Some(DeliveryConfig::Batch { window_secs: 5, max_items: 3, ttl_secs: 15 })
+    );
+    assert_eq!(policy.notify.get("duplicate").unwrap().delivery, Some(DeliveryConfig::Silent));
 }

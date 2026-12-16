@@ -184,11 +184,33 @@ tail -f logs/*.jsonl | jq -C .
   按类别决定降权时长（15min/5min/1min）与是否换站；确定性失败不降权
 - 复合错误按严重度取最高（429 > 5xx > curl18 > 404）；字节数里的 500/503 不会误判为 HTTP 码
 
-## 状态回复（0.2.3）
+## 通知注册表（0.6.0）
 
-每个转发的文件都会收到 bot 的回复并挂在原消息下：📥 已添加下载 / ⏭️ 跳过重复 /
-✅ 已完成下载 / 下载失败提示；`/mychatid` 的回复也一样。
-这些临时回复 **30 秒后自动销毁**，群里不留垃圾消息。
+通知按「事件 → 通知类型」注册表分发，业务代码只上报事件，不自己判断发不发。
+每种类型声明自己的投递策略（`src/notify/mod.rs`）：
+
+- `read`（已读取消息）：默认**静音**，只记日志
+- `queued`（已添加下载）/ `completed`（已完成）：默认**批量聚合**——8 秒窗口或满 10 条合并成一条发，30 秒后自毁
+- `failed`（下载失败）/ `manual_large`（需手动下载，带链接）：立即发且**常驻不删**
+- `duplicate`（跳过重复）：默认**静音**，但仍记入待清理记录供 `/dedup` 使用
+
+批量聚合把一次转发几百个文件的消息数从 N 条压到约 N/10 条，避免刷屏和撞单群限流。
+
+按 id 覆盖投递策略（不改代码），在 `config/message_policy.json`：
+
+```json
+{
+  "notify": {
+    "read": { "delivery": { "immediate": { "ttl_secs": 20 } } },
+    "queued": { "delivery": { "batch": { "window_secs": 5, "max_items": 3, "ttl_secs": 15 } } }
+  }
+}
+```
+
+`delivery` 取值：`"silent"` / `{"immediate":{"ttl_secs":N}}`（0=常驻）/ `{"batch":{...}}`；
+也可覆盖 `delete_original`（是否删原消息）。文案属于代码，配置不覆盖。
+
+命令回复（`/switch`、`/dedup`、`/mychatid` 等请求-响应）不进注册表，保持独立立即回复 + 30 秒自毁。
 
 ## 按群开关 /switch（0.2.4）
 
@@ -218,6 +240,8 @@ tail -f logs/*.jsonl | jq -C .
 （可用 `DEDUP_CONFIG_DIR` 改目录），进程重启后仍保留；文件损坏时按空态处理。
 注意：自动去重发的提示 TTL 由 `config/message_policy.json` 的
 `status_reply_ttl_secs.dedup_notice` 控制（默认 30 秒，0=不发）。
+手动模式（默认）的"跳过重复"回复由通知注册表的 `duplicate` 控制，0.6.0 起默认静音，
+但仍记入待清理记录，`/dedup` 照常能清掉重复文件消息。
 
 **限制**：Telegram Bot API 没有"列出群消息"接口，本命令只能清理功能上线后、
 已记录 message_id 的重复消息；上线前已存在的重复消息无法删除。
@@ -245,6 +269,7 @@ tail -f logs/*.jsonl | jq -C .
 - `src/api.rs`：Telegram Bot API 调用（getUpdates/getFile/download/delete/sendMessage）
 - `src/message.rs`：消息解析（文件提取、来源群识别、路径决策）
 - `src/dedup.rs`：下载状态机 + 进程内 Mutex + 跨进程锁目录（do not modify while another bot is running）
+- `src/notify/`：通知注册表（mod.rs 注册表与批量聚合，policy.rs 命令回复策略与 JSON 覆盖）
 - `src/dedup_store.rs`：/dedup 的 per-chat 自动开关与待清理记录（downloads/state.json 的 dedup 分节）
 - `src/model.rs`：数据结构
 - `tool/`：代理与构建工具（mihomo、用户态 gcc 脚本，均不入库）

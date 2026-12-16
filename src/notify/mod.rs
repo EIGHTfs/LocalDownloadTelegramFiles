@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 
 // 命令回复策略（/switch、/dedup 等请求-响应）留在 policy 子模块，不进主注册表。
 pub mod policy;
-pub use policy::{DeleteOriginalPolicy, MessagePolicy, StatusReplyKind, StatusReplyPolicy};
+pub use policy::{
+    DeleteOriginalPolicy, DeliveryConfig, MessagePolicy, NotifyOverride, StatusReplyKind,
+    StatusReplyPolicy,
+};
 
 // 业务生命周期事件：注册表按它分发。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -167,15 +170,37 @@ pub struct Registry {
 }
 
 impl Registry {
+    // 只用注册表默认值建索引（测试与无配置场景）。
     pub fn from_defaults() -> Self {
+        Self::build(|_| None)
+    }
+
+    // 按 message_policy.json 的 notify.<id> 覆盖 delivery / delete_original。
+    pub fn from_policy(policy: &MessagePolicy) -> Self {
+        Self::build(|id| policy.notify.get(id))
+    }
+
+    fn build<'a>(lookup: impl Fn(&str) -> Option<&'a NotifyOverride>) -> Self {
         let mut by_event: HashMap<NotifyEvent, Vec<Registered>> = HashMap::new();
         for def in NOTIFIERS {
+            let override_cfg = lookup(def.id);
+            let delivery = match override_cfg.and_then(|item| item.delivery.clone()) {
+                Some(DeliveryConfig::Silent) => Delivery::Silent,
+                Some(DeliveryConfig::Immediate { ttl_secs }) => Delivery::Immediate { ttl_secs },
+                Some(DeliveryConfig::Batch { window_secs, max_items, ttl_secs }) => {
+                    Delivery::Batch { window_secs, max_items, ttl_secs }
+                }
+                None => def.default_delivery,
+            };
+            let delete_original = override_cfg
+                .and_then(|item| item.delete_original)
+                .unwrap_or(def.delete_original);
             by_event.entry(def.event).or_default().push(Registered {
                 id: def.id,
                 render: def.render,
                 batch_headline: def.batch_headline,
-                delivery: def.default_delivery,
-                delete_original: def.delete_original,
+                delivery,
+                delete_original,
             });
         }
         Self { by_event }
@@ -191,10 +216,10 @@ impl Registry {
     }
 }
 
-// 进程级只读注册表：启动时建一次。
+// 进程级只读注册表：首次使用时按当前策略（含 JSON 覆盖）建一次。
 pub fn registry() -> &'static Registry {
     static GLOBAL: OnceLock<Registry> = OnceLock::new();
-    GLOBAL.get_or_init(Registry::from_defaults)
+    GLOBAL.get_or_init(|| Registry::from_policy(MessagePolicy::global()))
 }
 
 // ============ Batch 聚合缓冲 ============
@@ -418,6 +443,64 @@ mod tests {
             reg.notifiers_for(NotifyEvent::Failed)[0].delivery,
             Delivery::Immediate { ttl_secs: 0 }
         );
+    }
+
+    #[test]
+    fn json_override_changes_delivery_and_delete_flag() {
+        let mut policy = MessagePolicy::default();
+        policy.notify.insert(
+            "read".to_string(),
+            NotifyOverride {
+                delivery: Some(DeliveryConfig::Immediate { ttl_secs: 20 }),
+                delete_original: None,
+            },
+        );
+        policy.notify.insert(
+            "queued".to_string(),
+            NotifyOverride {
+                delivery: Some(DeliveryConfig::Silent),
+                delete_original: None,
+            },
+        );
+        policy.notify.insert(
+            "completed".to_string(),
+            NotifyOverride { delivery: None, delete_original: Some(false) },
+        );
+        let reg = Registry::from_policy(&policy);
+        // read 从默认静音改成立即发
+        assert_eq!(
+            reg.notifiers_for(NotifyEvent::Read)[0].delivery,
+            Delivery::Immediate { ttl_secs: 20 }
+        );
+        // queued 从默认批量改成静音
+        assert_eq!(reg.notifiers_for(NotifyEvent::Queued)[0].delivery, Delivery::Silent);
+        // completed 只覆盖 delete_original，投递策略仍用默认值
+        assert!(!reg.delete_original_for(NotifyEvent::Completed));
+        assert_eq!(
+            reg.notifiers_for(NotifyEvent::Completed)[0].delivery,
+            Delivery::Batch { window_secs: 8, max_items: 10, ttl_secs: 30 }
+        );
+        // 未覆盖的类型保持默认
+        assert_eq!(
+            reg.notifiers_for(NotifyEvent::Failed)[0].delivery,
+            Delivery::Immediate { ttl_secs: 0 }
+        );
+    }
+
+    #[test]
+    fn unknown_notifier_id_in_override_is_ignored() {
+        let mut policy = MessagePolicy::default();
+        policy.notify.insert(
+            "no_such_notifier".to_string(),
+            NotifyOverride {
+                delivery: Some(DeliveryConfig::Silent),
+                delete_original: Some(true),
+            },
+        );
+        // 不认识的 id 不应影响任何已注册类型。
+        let reg = Registry::from_policy(&policy);
+        assert_eq!(reg.notifiers_for(NotifyEvent::Read)[0].delivery, Delivery::Silent);
+        assert!(reg.delete_original_for(NotifyEvent::Completed));
     }
 
     #[test]

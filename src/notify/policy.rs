@@ -53,12 +53,35 @@ impl Default for StatusReplyPolicy {
     }
 }
 
-// 整体策略：两部分组合，字段缺失时各自回退默认值。
+// 通知注册表的投递策略覆盖（JSON 形态，与 notify::Delivery 一一对应）。
+// 配置只覆盖"发不发、怎么发、何时删"，不覆盖文案（文案属于代码逻辑）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryConfig {
+    // 不发，只记日志
+    Silent,
+    // 立即发；ttl_secs=0 表示常驻不删
+    Immediate { ttl_secs: u64 },
+    // 窗口内聚合
+    Batch { window_secs: u64, max_items: usize, ttl_secs: u64 },
+}
+
+// 按 notifier.id 覆盖：未写的字段沿用注册表默认值。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct NotifyOverride {
+    pub delivery: Option<DeliveryConfig>,
+    pub delete_original: Option<bool>,
+}
+
+// 整体策略：命令回复策略 + 通知注册表覆盖，字段缺失时各自回退默认值。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct MessagePolicy {
     pub delete_original: DeleteOriginalPolicy,
     pub status_reply_ttl_secs: StatusReplyPolicy,
+    // 通知注册表覆盖：键为 notifier.id（read/queued/completed/failed/manual_large/duplicate）。
+    pub notify: std::collections::HashMap<String, NotifyOverride>,
 }
 
 impl Default for MessagePolicy {
@@ -66,6 +89,7 @@ impl Default for MessagePolicy {
         Self {
             delete_original: DeleteOriginalPolicy::default(),
             status_reply_ttl_secs: StatusReplyPolicy::default(),
+            notify: std::collections::HashMap::new(),
         }
     }
 }
