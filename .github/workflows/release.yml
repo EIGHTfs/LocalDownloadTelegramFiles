@@ -1,0 +1,59 @@
+name: release
+
+# 构建只在打 v* tag 时触发，并建 GitHub Release 附二进制。
+# 日常 push/PR 只跑测试（见 test.yml），不消耗构建时间。
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+# 建 Release 需要写权限；GITHUB_TOKEN 由 GitHub 自动注入，无需额外 secret。
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Swatinem/rust-cache@v2
+
+      # 单步构建：不拆 install/build，避免 OOM 被杀时结论=None 不触发 failure 丢日志。
+      - name: 构建 release（单步，日志落盘）
+        run: |
+          set -o pipefail
+          bash build.sh 2>&1 | tee build.log
+
+      - name: 上传构建日志（失败时）
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+      # 产物名带 tag 与平台，下载即用；以后加 aarch64 时加 -aarch64 后缀即可。
+      - name: 准备产物
+        run: |
+          BINARY="local-download-telegram-files-${{ github.ref_name }}-linux-x86_64"
+          cp target/release/local-download-telegram-files "$BINARY"
+          chmod +x "$BINARY"
+          # 出包自检：读 ELF 头 e_machine（x86-64=0x3E），防双架构串味（skill 实测坑）。
+          # 用 Python 而非 readelf：runner 必有 Python，不依赖额外工具。
+          python3 - "$BINARY" <<'PY'
+          import struct, sys
+          with open(sys.argv[1], 'rb') as fh:
+              header = fh.read(20)
+          assert header[:4] == b'\x7fELF', '不是 ELF 文件'
+          machine = struct.unpack_from('<H', header, 18)[0]
+          assert machine == 0x3E, f'期望 x86-64(e_machine=0x3E)，实际 0x{machine:X}'
+          print('ELF 架构自检通过: x86-64')
+          PY
+
+      - name: 建 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: local-download-telegram-files-*-linux-x86_64
+          generate_release_notes: true

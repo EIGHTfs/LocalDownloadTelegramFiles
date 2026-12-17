@@ -1,0 +1,33 @@
+name: test
+
+# 测试自动跑：push 任意分支、PR、手动触发。构建产物不在这里生成（见 release.yml）。
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 缓存 cargo 依赖与 target：第二次起构建明显变快。单架构（x86_64）无串味风险，
+      # 以后加 aarch64 时缓存 key 必须带架构（见 ci-build-troubleshoot skill）。
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 运行测试
+        # pipefail 必须开：tee 会掩盖 bash build.sh 的失败退出码（skill 实测坑）。
+        run: |
+          set -o pipefail
+          bash build.sh test 2>&1 | tee /tmp/test.log
+
+      # CI 日志 blob 常丢（BlobNotFound），本地留存 + artifact 兜底。
+      - name: 上传测试日志（失败时）
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-log
+          path: /tmp/test.log
+          retention-days: 7
+          if-no-files-found: ignore
