@@ -92,5 +92,8 @@ pub(crate) const CACHE_STATUS: &str = "direct_link";
 
 mod coordinator;
 mod state;
+mod task_state;
+
+pub use task_state::TaskState;
 
 pub use coordinator::{scan_part_files, DownloadCoordinator};
