@@ -300,3 +300,13 @@ mod tests {
         assert_eq!(clean_component("   "), "unknown");
     }
 }
+
+// 消息解析与文本处理：各子模块此前平铺在 src/ 顶层，收进本目录按职责分组。
+// 用 pub use 再导出，保持外部路径可用。
+pub mod error_policy;
+pub mod model;
+pub mod redact;
+
+pub use error_policy::*;
+pub use redact::*;
+

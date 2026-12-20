@@ -5,13 +5,12 @@
 
 pub mod api;
 pub mod config;
+pub mod message;
+// 兼容路径：message/error_policy/model/redact 已收进 message/ 目录，保持根路径引用可用。
+pub use message::{error_policy, model, redact};
 // 兼容路径：这些模块已收进 config/ 目录，但外部代码仍用 crate::storage 等根路径引用。
 // 用根级 re-export 保持调用点零改动。
 pub use config::{storage, resolver_store, switches, dedup_store, pending_deletes, inbox};
 pub mod dedup;
-pub mod error_policy;
 pub mod large_file;
-pub mod message;
 pub mod notify;
-pub mod model;
-pub mod redact;
