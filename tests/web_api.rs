@@ -86,6 +86,26 @@ async fn api_requires_bearer_token() {
 }
 
 #[tokio::test]
+async fn index_page_is_public_and_contains_token_input() {
+    let (base, handle) = spawn_test_server(test_state(), "t").await;
+    let client = reqwest::Client::new();
+    // 静态页不需要 token：无 header 也能打开（token 由页面 JS 输入）。
+    let resp = client.get(format!("{}/", base)).send().await.unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("tokenInput"), "页面应含 token 输入框");
+    assert!(body.contains("WEB_TOKEN"), "页面应说明 token 来源");
+    assert!(body.contains("/static/app.js"), "页面应外链 app.js（非内联脚本）");
+    // app.js 路由：JS 已拆分，含真实端点调用。
+    let resp = client.get(format!("{}/static/app.js", base)).send().await.unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let js = resp.text().await.unwrap();
+    assert!(js.contains("/api/tasks"), "app.js 应调用 tasks 端点");
+    assert!(js.contains("Authorization"), "app.js 应带 Bearer token");
+    handle.abort();
+}
+
+#[tokio::test]
 async fn readonly_endpoints_return_valid_json() {
     let (base, handle) = spawn_test_server(test_state(), "t").await;
     let client = reqwest::Client::new();

@@ -170,7 +170,10 @@ curl -H "Authorization: Bearer $WEB_TOKEN" http://<本机IP>:8080/api/tasks
 端点：`/api/health`（版本+运行时长）、`/api/tasks`（任务列表+进度）、`/api/stats`（完成/失败计数）、
 `/api/switches`（各群开关）、`/api/resolvers`（解析站配置）。返回 JSON。
 
-实现在 `src/web/`，详情见 `docs/待办-WebAPI.md`。API 能看到所有下载文件路径，token 务必保密。
+浏览器打开 `http://<本机IP>:8080/` 是一个只读仪表盘静态页（单文件，已编译进二进制，无需额外部署）。
+页面首次要输入 WEB_TOKEN（存浏览器 localStorage，不进 URL），之后每 5 秒自动刷新。
+
+实现在 `src/web/` + `web/static/index.html`，详情见 `docs/待办-WebAPI.md`。API 能看到所有下载文件路径，token 务必保密。
 
 ## 日志（0.2.0）
 
