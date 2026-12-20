@@ -55,7 +55,20 @@ jobs:
           PY
 
       - name: 建 GitHub Release
+        # 只有 tag 触发才有 tag 上下文；workflow_dispatch 在分支上跑时没有 tag，
+        # 跳过 Release 步骤，改由下面的 artifact 提供产物供手动验证。
+        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: local-download-telegram-files-*-linux-x86_64
           generate_release_notes: true
+
+      # 手动触发（workflow_dispatch）时把二进制传成 artifact：
+      # 无 tag 上下文发不了 Release，但仍要能拿到产物验证（如 glibc 兼容性）。
+      - name: 上传二进制 artifact（手动触发时）
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-linux-x86_64
+          path: local-download-telegram-files-*-linux-x86_64
+          retention-days: 7
