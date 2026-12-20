@@ -150,7 +150,10 @@ pub async fn download_file(
     save_path: &std::path::Path,
     attempt: u32,
 ) -> Result<usize> {
-    const MAX_ATTEMPTS: u32 = 5;
+    // getFile 连续超时说明该端点对当前 file_id 不通（实测 mehrnet 对某些 file_id 稳定超时），
+    // 重试 5 次（每次 30s 超时）会浪费 ~2.5 分钟才降级解析站；减到 2 次足够区分
+    // "瞬时抖动"与"确定性不通"，再失败立即降级。
+    const MAX_ATTEMPTS: u32 = 2;
     const STREAM_FLUSH_INTERVAL: u64 = 4 * 1024 * 1024;
 
     let part_path = crate::download::part_path_for(save_path);

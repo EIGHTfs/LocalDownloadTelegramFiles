@@ -70,7 +70,10 @@ pub async fn download(
         Err(anyhow!("file is too big: {} bytes", known_size.unwrap_or(0)))
     } else {
         let mut result = api::download_file(client, api_base, file_id, save_path, 1).await;
-        for attempt in 1..=2u32 {
+        // 外层重试 1 次（合计 2 次 download_file）：内层 getFile 已经重试 2 次，
+        // 外层再多次只会拖慢降级到解析站（实测 15 次尝试耗 7 分钟）。
+        const BOT_API_OUTER_RETRIES: u32 = 1;
+        for attempt in 1..=BOT_API_OUTER_RETRIES {
             match &result {
                 Ok(_) => break,
                 Err(err) => {
