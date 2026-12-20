@@ -39,6 +39,15 @@ impl SwitchStore {
     }
 
     // 查询某群是否开启：未配置 = false（默认关闭）。
+    // 所有开关状态（供 HTTP API 只读展示）。
+    pub fn all(&self) -> std::collections::HashMap<i64, bool> {
+        self.state
+            .lock()
+            .ok()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
     pub fn is_on(&self, chat_id: i64) -> bool {
         let guard = self.state.lock().expect("switch store mutex poisoned");
         guard.get(&chat_id).copied().unwrap_or(false)

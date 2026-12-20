@@ -1,0 +1,115 @@
+// Web API 集成测试：起真实 HTTP server（随机端口），验证 token 认证与只读端点。
+// 需求：认证是最大风险点（API 能看到所有下载文件路径），必须实测 401/200 行为，
+//       不能只靠读代码。用真实 TcpListener + reqwest，零新增依赖。
+
+use local_download_telegram_files::config::{Config, ResolverStore, SwitchStore};
+use local_download_telegram_files::dedup::DownloadCoordinator;
+use local_download_telegram_files::web::{self, WebState};
+use std::sync::Arc;
+
+// 构造一个最小 WebState：用临时目录，避免污染真实 downloads/config。
+// Config 没有 Default（敏感配置必须显式加载），这里填一组测试安全值。
+fn test_state() -> WebState {
+    let dir = std::env::temp_dir().join(format!(
+        "tg-dl-web-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("创建临时目录失败");
+    let config = Arc::new(Config {
+        base: "http://127.0.0.1:1".to_string(),
+        poll_timeout: 1,
+        download_dir: dir.clone(),
+        delete_after: false,
+        proxy_url: String::new(),
+        client_timeout: std::time::Duration::from_secs(1),
+        client_connect_timeout: std::time::Duration::from_secs(1),
+        allowed_chats: Default::default(),
+        group_by_source: false,
+        dir_template: String::new(),
+        bot_api_download_concurrency: 1,
+        curl_download_concurrency: 1,
+        bot_api_max_download_mb: 20,
+        resolver_sites: Vec::new(),
+    });
+    let coordinator = Arc::new(DownloadCoordinator::new(&dir));
+    let switches = Arc::new(SwitchStore::new(&dir));
+    let resolver_store = Arc::new(ResolverStore::new(Some(dir)));
+    WebState::from_app(config, coordinator, switches, resolver_store)
+}
+
+// 起一个绑定 127.0.0.1:0 的 server，返回 base url 与退出句柄。
+async fn spawn_test_server(state: WebState, token: &str) -> (String, tokio::task::JoinHandle<()>) {
+    let app = web::routes::router(state, token.to_string());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{}", addr), handle)
+}
+
+#[tokio::test]
+async fn api_requires_bearer_token() {
+    let (base, handle) = spawn_test_server(test_state(), "secret-token").await;
+    let client = reqwest::Client::new();
+
+    // 无 token → 401
+    let resp = client.get(format!("{}/api/health", base)).send().await.unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 错误 token → 401
+    let resp = client
+        .get(format!("{}/api/health", base))
+        .header("authorization", "Bearer wrong")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 正确 token → 200 + JSON 含 version
+    let resp = client
+        .get(format!("{}/api/health", base))
+        .header("authorization", "Bearer secret-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+    assert!(body["uptime_secs"].is_u64());
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn readonly_endpoints_return_valid_json() {
+    let (base, handle) = spawn_test_server(test_state(), "t").await;
+    let client = reqwest::Client::new();
+    for endpoint in ["tasks", "switches", "resolvers"] {
+        let resp = client
+            .get(format!("{}/api/{}", base, endpoint))
+            .header("authorization", "Bearer t")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "端点 {} 应返回 200", endpoint);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(body.is_array(), "端点 {} 应返回数组", endpoint);
+    }
+    // stats 是聚合对象，不是数组。
+    let resp = client
+        .get(format!("{}/api/stats", base))
+        .header("authorization", "Bearer t")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(body["pending_count"].is_u64(), "stats 应含 pending_count");
+    assert!(body["done_count"].is_u64(), "stats 应含 done_count");
+    handle.abort();
+}

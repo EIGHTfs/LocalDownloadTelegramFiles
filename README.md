@@ -152,6 +152,26 @@ bash build.sh test
 
 私密群没有 username（`chat.username` 为空）→ 无法拼 t.me 链接，大文件只打印失败日志，自动解析站也不可用。
 
+## 只读 Web API（0.7.0 起）
+
+可选功能：给网页/安卓端提供状态查询，**纯只读**，不触发任何写操作。配置 `.env` 才启用：
+
+```env
+WEB_TOKEN=<长随机串>   # 必填；不配就不启动 API（安全默认）
+WEB_PORT=8080          # 可选，默认 8080
+```
+
+所有请求带 `Authorization: Bearer <token>`，否则 401。token 用 32 字节以上随机串，别写进 URL/日志。
+
+```bash
+curl -H "Authorization: Bearer $WEB_TOKEN" http://<本机IP>:8080/api/tasks
+```
+
+端点：`/api/health`（版本+运行时长）、`/api/tasks`（任务列表+进度）、`/api/stats`（完成/失败计数）、
+`/api/switches`（各群开关）、`/api/resolvers`（解析站配置）。返回 JSON。
+
+实现在 `src/web/`，详情见 `docs/待办-WebAPI.md`。API 能看到所有下载文件路径，token 务必保密。
+
 ## 日志（0.2.0）
 
 结构化 JSONL 日志（tracing）：控制台 + `logs/<包名>.<日期>.jsonl` 按天滚动、非阻塞写盘，
@@ -265,13 +285,17 @@ tail -f logs/*.jsonl | jq -C .
 ## 目录结构
 
 - `src/main.rs`：流程编排（长轮询 → 白名单过滤 → 命令处理 → 下载 → 删除）
-- `src/config.rs`：配置读取（token/白名单/分组模板等）
-- `src/api.rs`：Telegram Bot API 调用（getUpdates/getFile/download/delete/sendMessage）
-- `src/message.rs`：消息解析（文件提取、来源群识别、路径决策）
-- `src/dedup.rs`：下载状态机 + 进程内 Mutex + 跨进程锁目录（do not modify while another bot is running）
+- `src/lib.rs`：模块声明
+- `src/logging.rs`：JSONL 日志初始化与轮转
+- `src/tasks.rs`：任务编排（下载结果处理、通知派发）
+- `src/api/`：Telegram Bot API 调用（getUpdates/getFile/download/delete/sendMessage）
+- `src/config/`：配置读取与状态持久化（config/storage/inbox/switches/dedup_store/pending_deletes/resolver_store）
+- `src/dedup/`：下载状态机 + 进程内 Mutex + 跨进程锁目录（do not modify while another bot is running）
+- `src/download/`：下载引擎（解析站协议、curl 续传、文件提交）
+- `src/message/`：消息解析（文件提取、来源群识别、路径决策、错误分类、脱敏）
 - `src/notify/`：通知注册表（mod.rs 注册表与批量聚合，policy.rs 命令回复策略与 JSON 覆盖）
-- `src/dedup_store.rs`：/dedup 的 per-chat 自动开关与待清理记录（downloads/state.json 的 dedup 分节）
-- `src/model.rs`：数据结构
+- `src/runtime/`：运行时（轮询、调度、命令处理）
+- `src/web/`：只读 HTTP API（0.7.0 起，axum + Bearer token）
 - `tool/`：代理与构建工具（mihomo、用户态 gcc 脚本，均不入库）
 - `downloads/`：下载落盘目录（自动生成，被忽略）
 

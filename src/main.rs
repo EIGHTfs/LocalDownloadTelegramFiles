@@ -60,6 +60,20 @@ async fn main() -> Result<()> {
         state.config.base.clone(),
         std::time::Duration::from_secs(1),
     );
+    // 只读 Web API：WEB_TOKEN 配了才启动（安全默认，没配就跳过）。
+    // 从 AppState clone 需要的 Arc，与 Telegram 主循环并行；server 挂了不影响 bot。
+    if let Some(web_config) = local_download_telegram_files::web::WebConfig::from_env() {
+        let web_state = local_download_telegram_files::web::WebState::from_app(
+            state.config.clone(),
+            state.coordinator.clone(),
+            state.switches.clone(),
+            state.resolver_store.clone(),
+        );
+        local_download_telegram_files::web::spawn(web_state, web_config);
+    } else {
+        tracing::info!("WEB_TOKEN 未配置，跳过只读 Web API（bot 主流程不受影响）");
+    }
+
     runtime::run_loop(state).await;
     Ok(())
 }

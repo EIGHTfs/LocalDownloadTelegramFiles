@@ -14,3 +14,4 @@ pub use config::{storage, resolver_store, switches, dedup_store, pending_deletes
 pub mod dedup;
 pub mod download;
 pub mod notify;
+pub mod web;

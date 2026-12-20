@@ -16,3 +16,5 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json", "registry"] }
 tracing-appender = "0.2"
+# 只读 HTTP API：给网页/安卓端提供状态查询。第一版无静态页，只用 axum 核心。
+axum = "0.8"

@@ -1,0 +1,110 @@
+// 只读 handlers：从内存 store + 磁盘 .part 文件拼出 DTO。
+// 需求：第一版全只读，不触发任何写操作；进度靠扫 .part 当前大小（轮询时现算），
+//       不引入 WebSocket，保持简单。
+
+use crate::config::ResolverProtocol;
+use crate::web::dto::{HealthView, ResolverView, StatsView, SwitchView, TaskView};
+use crate::web::state::WebState;
+use axum::extract::State;
+use axum::Json;
+
+pub async fn health(State(state): State<WebState>) -> Json<HealthView> {
+    Json(HealthView {
+        version: env!("CARGO_PKG_VERSION"),
+        uptime_secs: state.started_at.elapsed().as_secs(),
+    })
+}
+
+// 任务列表：pending 快照 + 扫 .part 算进度。
+// file_id 不 expose（内部标识，前端用不到），只给显示名与状态。
+pub async fn tasks(State(state): State<WebState>) -> Json<Vec<TaskView>> {
+    let pending = state.coordinator.pending_tasks();
+    let mut views = Vec::with_capacity(pending.len());
+    for task in pending {
+        let part_path = std::path::Path::new(&task.save_path).with_extension(
+            std::path::Path::new(&task.save_path)
+                .extension()
+                .map(|ext| format!("{}.part", ext.to_string_lossy()))
+                .unwrap_or_else(|| "part".to_string()),
+        );
+        let part_size = std::fs::metadata(&part_path).ok().map(|meta| meta.len());
+        let progress_pct = match (part_size, task.size) {
+            (Some(current), Some(total)) if total > 0 => {
+                Some((current as f64 / total as f64 * 100.0).min(100.0))
+            }
+            _ => None,
+        };
+        let task_state = if task.retry_at > 0 {
+            "retry"
+        } else if part_size.is_some() {
+            "downloading"
+        } else {
+            "pending"
+        };
+        views.push(TaskView {
+            file_unique_id: task.file_unique_id,
+            file_name: task.name,
+            state: task_state.to_string(),
+            size_bytes: task.size,
+            progress_pct,
+            source_chat_id: task.chat_id,
+        });
+    }
+    Json(views)
+}
+
+// 统计：pending 数 + 从 state.json 的 tasks 分节数 done/failed。
+pub async fn stats(State(state): State<WebState>) -> Json<StatsView> {
+    let pending_count = state.coordinator.pending_tasks().len();
+    // tasks 分节是 uid -> 状态字符串（done/failed/...）；文件损坏则按 0 计，不影响 API 可用。
+    let statuses: std::collections::HashMap<String, String> =
+        crate::storage::load_section(&state.config.download_dir.join("state.json"), "tasks")
+            .unwrap_or_default();
+    let mut done_count = 0;
+    let mut failed_count = 0;
+    for status in statuses.values() {
+        match status.as_str() {
+            "done" => done_count += 1,
+            "failed" => failed_count += 1,
+            _ => {}
+        }
+    }
+    Json(StatsView {
+        pending_count,
+        done_count,
+        failed_count,
+    })
+}
+
+pub async fn switches(State(state): State<WebState>) -> Json<Vec<SwitchView>> {
+    let mut values: Vec<SwitchView> = state
+        .switches
+        .all()
+        .into_iter()
+        .map(|(chat_id, enabled)| SwitchView { chat_id, enabled })
+        .collect();
+    values.sort_by_key(|item| item.chat_id);
+    Json(values)
+}
+
+pub async fn resolvers(State(state): State<WebState>) -> Json<Vec<ResolverView>> {
+    // 用真正的 store 快照：/reload 后 API 也能看到最新配置。
+    let sites = state.resolver_store.snapshot();
+    Json(
+        sites
+            .into_iter()
+            .map(|site| {
+                let protocol = match site.protocol {
+                    ResolverProtocol::JsonSameHost => "json_same_host",
+                    ResolverProtocol::FormToken => "form_token",
+                };
+                ResolverView {
+                    priority: site.priority,
+                    base: site.base,
+                    protocol: protocol.to_string(),
+                    interval_ms: site.interval_ms,
+                }
+            })
+            .collect(),
+    )
+}

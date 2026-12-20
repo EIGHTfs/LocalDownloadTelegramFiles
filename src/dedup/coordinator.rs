@@ -113,6 +113,15 @@ impl DownloadCoordinator {
 
     // 列出 pending 任务的目标保存路径（不含 .part）：供 .part 兜底扫描区分
     // "有状态记录的续传任务" 与 "真的孤立半成品"。
+    // 只读快照：正在下载/待重试的任务（供 HTTP API 展示进度，不改变内部状态）。
+    pub fn pending_tasks(&self) -> Vec<crate::dedup::PendingTask> {
+        self.pending
+            .lock()
+            .ok()
+            .map(|guard| guard.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub fn pending_save_paths(&self) -> Vec<String> {
         self.pending_save_path_entries()
             .into_iter()
