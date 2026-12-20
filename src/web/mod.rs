@@ -44,7 +44,7 @@ pub async fn serve(state: WebState, config: WebConfig) -> Result<()> {
     let app = routes::router(state, config.token);
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(port = config.port, "Web API 已启动（只读，需 Bearer token）");
+    tracing::info!(port = config.port, "Web API 已启动（Bearer token 鉴权；读 + switch/reload 写）");
     axum::serve(listener, app).await?;
     Ok(())
 }
