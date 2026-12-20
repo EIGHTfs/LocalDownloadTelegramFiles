@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 
-use super::{now_unix_secs, state_file, CACHE_STATUS, CachedLink, PartialLinkState, PendingTask};
+use super::{now_unix_secs, state_file, CACHE_STATUS, CachedLink, PartialLinkState, PendingTask, TaskState};
 
 pub(super) fn load_state(
     download_dir: &Path,
@@ -15,7 +15,10 @@ pub(super) fn load_state(
     HashMap<String, PartialLinkState>,
 ) {
     let path = state_file(download_dir);
-    let value: Value = match crate::storage::load_section(&path, crate::storage::SECTION_TASKS) {
+    // C3/C4：优先读新前缀 key（task:items）；没有则读旧分节 tasks（迁移前过渡）。
+    let value: Value = match crate::storage::load_section(&path, crate::storage::KEY_TASKS)
+        .or_else(|| crate::storage::load_section(&path, crate::storage::LEGACY_SECTION_TASKS))
+    {
         Some(value) => value,
         None => return (HashSet::new(), HashMap::new(), HashMap::new(), HashMap::new()),
     };
@@ -26,9 +29,13 @@ pub(super) fn load_state(
     match value {
         Value::Object(map) => {
             for (key, val) in map {
+                // tag 统一从 "state"（新）或 "status"（旧）取：done / downloading / direct_link。
+                let tag = val.get("state").and_then(Value::as_str)
+                    .or_else(|| val.get("status").and_then(Value::as_str));
                 match val {
-                    Value::String(tag) if tag == "done" => { done.insert(key); }
-                    Value::Object(ref obj) if obj.get("status").and_then(Value::as_str) == Some(CACHE_STATUS) => {
+                    Value::String(ref text) if text == "done" => { done.insert(key); }
+                    Value::Object(_) if tag == Some("done") => { done.insert(key); }
+                    Value::Object(_) if tag == Some(CACHE_STATUS) => {
                         // 直链缓存项：过期项直接忽略，有效项加载进内存并按 uid 索引。
                         let (successful_link, partial_link) = parse_cached_link(&val);
                         if let Some(link) = successful_link {
@@ -42,7 +49,7 @@ pub(super) fn load_state(
                             }
                         }
                     }
-                    Value::Object(_) => {
+                    Value::Object(_) if tag == Some("downloading") => {
                         if let Some(task) = parse_pending(&val) {
                             pending.insert(key, task);
                         }
@@ -56,9 +63,22 @@ pub(super) fn load_state(
     (done, pending, links, partial_links)
 }
 
-// 从 JSON 对象解析 PendingTask；字段不全返回 None（不编造默认值）。
+// C3：从 JSON 对象解析 PendingTask（显式状态或旧 downloading 格式均支持）。
+// 字段不全返回 None（不编造默认值）。
 fn parse_pending(value: &Value) -> Option<PendingTask> {
-    if value.get("status")?.as_str()? != "downloading" { return None; }
+    // 显式状态：state 字段是 "downloading"/"retry_wait"/"parsing"/"queued"/"committing"。
+    // 用 TaskState 反序列化校验状态合法性，旧格式仍走 status=="downloading" 分支。
+    let status = if let Some(state_tag) = value.get("state").and_then(Value::as_str) {
+        let parsed: TaskState = serde_json::from_value(json!({"state": state_tag})).ok()?;
+        match parsed {
+            TaskState::Downloading | TaskState::RetryWait { .. } | TaskState::Parsing
+            | TaskState::Queued | TaskState::Committing => "downloading",
+            _ => return None,
+        }
+    } else {
+        value.get("status")?.as_str()?
+    };
+    if status != "downloading" { return None; }
     Some(PendingTask {
         file_id: value.get("file_id")?.as_str()?.to_string(),
         file_unique_id: value.get("file_unique_id")?.as_str()?.to_string(),
@@ -83,7 +103,10 @@ fn read_link_size(value: &Value) -> Option<u64> {
 fn parse_cached_link(
     value: &Value,
 ) -> (Option<CachedLink>, Option<(String, PartialLinkState)>) {
-    if value.get("status").and_then(Value::as_str) != Some(CACHE_STATUS) {
+    // C3/C4：tag 从 "state"（新）或 "status"（旧）取，兼容过渡期两种格式。
+    let tag = value.get("state").and_then(Value::as_str)
+        .or_else(|| value.get("status").and_then(Value::as_str));
+    if tag != Some(CACHE_STATUS) {
         return (None, None);
     }
     let Some(url) = value.get("url").and_then(Value::as_str) else {
@@ -137,11 +160,11 @@ pub(super) fn save_state(
     let path = state_file(download_dir);
     let mut object = serde_json::Map::new();
     for id in done {
-        object.insert(id.clone(), json!("done"));
+        object.insert(id.clone(), json!({"state": "done"}));
     }
     for (uid, task) in pending {
         object.insert(uid.clone(), json!({
-            "status": "downloading",
+            "state": "downloading",
             "file_id": task.file_id,
             "file_unique_id": task.file_unique_id,
             "message_id": task.message_id,
@@ -158,7 +181,7 @@ pub(super) fn save_state(
     for (uid, link) in links {
         if link.expire_at <= now { continue; }
         object.insert(uid.clone(), json!({
-            "status": CACHE_STATUS,
+            "state": CACHE_STATUS,
             "url": link.url,
             "expire_at": link.expire_at,
             "size": link.size,
@@ -171,7 +194,7 @@ pub(super) fn save_state(
             continue;
         }
         object.insert(key.clone(), json!({
-            "status": CACHE_STATUS,
+            "state": CACHE_STATUS,
             "kind": partial.kind,
             "key": key,
             "url": partial.url,
@@ -180,7 +203,7 @@ pub(super) fn save_state(
             "size": partial.size,
         }));
     }
-    crate::storage::save_section(&path, crate::storage::SECTION_TASKS, &Value::Object(object))
+    crate::storage::save_section(&path, crate::storage::KEY_TASKS, &Value::Object(object))
         .with_context(|| format!("提交状态文件失败: {:?}", path))?;
     Ok(())
 }
@@ -250,6 +273,22 @@ mod tests {
         assert_eq!(links.get("UID_LIVE").expect("未过期缓存应加载").url, "http://live");
         assert!(!links.contains_key("UID_OLD"), "过期缓存加载时应忽略");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    // C4：save_state 必须写新前缀 key（task:items）且用显式 state tag，
+    // 不能靠双读旧格式蒙混（否则迁移后仍是旧格式）。
+    #[test]
+    fn save_state_uses_new_key_and_explicit_state_tag() {
+        let dir = fresh_test_dir("newfmt");
+        let done: HashSet<String> = ["UID_DONE".to_string()].into_iter().collect();
+        let pending: HashMap<String, PendingTask> = HashMap::new();
+        let links: HashMap<String, CachedLink> = HashMap::new();
+        let partials: HashMap<String, PartialLinkState> = HashMap::new();
+        super::save_state(&dir, &done, &pending, &links, &partials).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(state_file(&dir)).unwrap()).unwrap();
+        assert!(raw.get("task:items").is_some(), "应写 task:items 新 key");
+        assert_eq!(raw["task:items"]["UID_DONE"]["state"], "done", "done 应是显式 state 对象");
     }
 
     // save_link 落盘后能被新 coordinator 读回；过期项不会被持久化。
