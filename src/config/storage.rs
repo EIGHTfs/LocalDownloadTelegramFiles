@@ -72,13 +72,6 @@ pub const LEGACY_SECTION_TASKS: &str = "tasks";
 pub const LEGACY_SECTION_INBOX: &str = "inbox";
 pub const LEGACY_SECTION_DEDUP: &str = "dedup";
 
-// SECTION_* 别名：Step7 完成切换前，运行时调用点继续用这些名字（值 = 旧分节名）。
-// Step7 会把调用点改成 KEY_* 并删除这些别名。
-pub const SECTION_TASKS: &str = LEGACY_SECTION_TASKS;
-pub const SECTION_INBOX: &str = LEGACY_SECTION_INBOX;
-pub const SECTION_DEDUP: &str = LEGACY_SECTION_DEDUP;
-pub const SECTION_SWITCHES: &str = "switches";
-pub const SECTION_PENDING_DELETES: &str = "pending_deletes";
 
 // 全局状态目录：main 启动时设置（=download_dir）；PendingDeleteStore::global 等
 // 没有配置上下文的调用点通过 global_state_path() 取统一 state.json 路径。

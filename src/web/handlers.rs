@@ -63,12 +63,6 @@ pub async fn stats(State(state): State<WebState>) -> Json<StatsView> {
             &state.config.download_dir.join("state.json"),
             crate::storage::KEY_TASKS,
         )
-        .or_else(|| {
-            crate::storage::load_section(
-                &state.config.download_dir.join("state.json"),
-                crate::storage::LEGACY_SECTION_TASKS,
-            )
-        })
         .unwrap_or_default();
     let mut done_count = 0;
     let mut failed_count = 0;

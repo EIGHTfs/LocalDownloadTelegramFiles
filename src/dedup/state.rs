@@ -16,9 +16,7 @@ pub(super) fn load_state(
 ) {
     let path = state_file(download_dir);
     // C3/C4：优先读新前缀 key（task:items）；没有则读旧分节 tasks（迁移前过渡）。
-    let value: Value = match crate::storage::load_section(&path, crate::storage::KEY_TASKS)
-        .or_else(|| crate::storage::load_section(&path, crate::storage::LEGACY_SECTION_TASKS))
-    {
+    let value: Value = match crate::storage::load_section(&path, crate::storage::KEY_TASKS) {
         Some(value) => value,
         None => return (HashSet::new(), HashMap::new(), HashMap::new(), HashMap::new()),
     };
@@ -244,7 +242,7 @@ mod tests {
     #[test]
     fn load_state_reads_done_and_pending() {
         let dir = fresh_test_dir("state");
-        fs::write(state_file(&dir), r#"{"tasks":{"UID_DONE":"done","UID_PEND":{"status":"downloading","file_id":"F","file_unique_id":"UID_PEND","message_id":9,"chat_id":-100,"name":"n.zip","save_path":"p"}}}"#).unwrap();
+        fs::write(state_file(&dir), r#"{"task:items":{"UID_DONE":{"state":"done"},"UID_PEND":{"state":"downloading","file_id":"F","file_unique_id":"UID_PEND","message_id":9,"chat_id":-100,"name":"n.zip","save_path":"p"}}}"#).unwrap();
         let (done, pending, links, _partial_links) = load_state(&dir);
         assert!(done.contains("UID_DONE"));
         let task = pending.get("UID_PEND").expect("pending 应加载");
@@ -263,7 +261,7 @@ mod tests {
         fs::write(
             state_file(&dir),
             format!(
-                r#"{{"tasks":{{"UID_LIVE":{{"status":"direct_link","url":"http://live","expire_at":{}}},"UID_OLD":{{"status":"direct_link","url":"http://old","expire_at":{}}}}}}}"#,
+                r#"{{"task:items":{{"UID_LIVE":{{"state":"direct_link","url":"http://live","expire_at":{}}},"UID_OLD":{{"state":"direct_link","url":"http://old","expire_at":{}}}}}}}"#,
                 future, past
             ),
         )
@@ -375,7 +373,7 @@ mod tests {
         fs::write(
             state_file(&dir),
             serde_json::json!({
-              "tasks": {
+              "task:items": {
                 "UID_OLD": {
                     "status": CACHE_STATUS,
                     "url": "http://old/file",
