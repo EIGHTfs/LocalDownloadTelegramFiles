@@ -35,6 +35,7 @@ tool/cc-test
 config/cache.db
 config/config/
 config/.trash/
+**/.trash/
 node_modules/
 node_modules.orig/
 
