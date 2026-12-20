@@ -5,16 +5,13 @@
 
 pub mod api;
 pub mod config;
+// 兼容路径：这些模块已收进 config/ 目录，但外部代码仍用 crate::storage 等根路径引用。
+// 用根级 re-export 保持调用点零改动。
+pub use config::{storage, resolver_store, switches, dedup_store, pending_deletes, inbox};
 pub mod dedup;
-pub mod dedup_store;
 pub mod error_policy;
-pub mod inbox;
 pub mod large_file;
 pub mod message;
 pub mod notify;
 pub mod model;
-pub mod pending_deletes;
 pub mod redact;
-pub mod resolver_store;
-pub mod storage;
-pub mod switches;

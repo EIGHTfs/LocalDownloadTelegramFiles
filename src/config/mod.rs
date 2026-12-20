@@ -315,3 +315,20 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+// 配置与运行状态持久化：各子模块此前平铺在 src/ 顶层，收进本目录按职责分组。
+// 用 pub use 再导出，外部 `crate::config::X` 与 `crate::X` 路径均保持可用，调用点零改动。
+pub mod storage;
+pub mod resolver_store;
+pub mod switches;
+pub mod dedup_store;
+pub mod pending_deletes;
+pub mod inbox;
+
+pub use storage::*;
+pub use resolver_store::*;
+pub use switches::*;
+pub use dedup_store::*;
+pub use pending_deletes::*;
+pub use inbox::*;
+
