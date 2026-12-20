@@ -112,7 +112,7 @@ fn atomic_write_leaves_valid_json() {
 
     let raw = fs::read_to_string(store.path()).expect("文件应存在");
     let parsed: serde_json::Value = serde_json::from_str(&raw).expect("落盘应是合法 JSON");
-    let section = parsed.get("dedup").expect("状态文件应有 dedup 分节");
+    let section = parsed.get("state:dedup").expect("状态文件应有 dedup 分节");
     assert_eq!(section.get("auto").and_then(|a| a.get("-100123")).and_then(|v| v.as_bool()), Some(true));
     let pending = section.get("pending").and_then(|v| v.as_array()).expect("pending 应是数组");
     assert_eq!(pending.len(), 1);

@@ -111,7 +111,7 @@ impl DedupStore {
 fn read_dedup_file(path: &Path) -> Result<DedupFile> {
     let parsed: serde_json::Value = match crate::storage::load_section(
         path,
-        crate::storage::SECTION_DEDUP,
+        crate::storage::KEY_DEDUP,
     ) {
         Some(value) => value,
         None => return Ok(DedupFile::default()),
@@ -144,7 +144,7 @@ fn write_dedup_file(path: &Path, state: &DedupFile) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("创建去重状态目录失败: {:?}", parent))?;
     }
-    crate::storage::save_section(path, crate::storage::SECTION_DEDUP, state)
+    crate::storage::save_section(path, crate::storage::KEY_DEDUP, state)
         .with_context(|| format!("原子替换去重状态文件失败: {:?}", path))?;
     Ok(())
 }

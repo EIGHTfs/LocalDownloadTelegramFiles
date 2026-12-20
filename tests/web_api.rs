@@ -142,11 +142,11 @@ async fn stats_counts_mixed_task_state_types() {
     let state_path = state.download_dir.join("state.json");
     std::fs::write(
         &state_path,
-        r#"{"tasks":{
-            "UID_DONE_1":"done",
+        r#"{"task:items":{
+            "UID_DONE_1":{"state":"done"},
             "UID_DONE_2":"done",
-            "UID_FAILED":"failed",
-            "UID_PENDING":{"status":"downloading","name":"a.zip","size":1043}
+            "UID_FAILED":{"state":"failed"},
+            "UID_PENDING":{"state":"downloading","name":"a.zip","size":1043}
         }}"#,
     )
     .expect("写 state.json 失败");

@@ -72,7 +72,7 @@ impl SwitchStore {
 // 思路：逐字段解析，值必须是 bool、键必须是可解析的 i64；跳过坏项而非整体失败。
 fn read_switches(path: &Path) -> Result<HashMap<i64, bool>> {
     let mut result = HashMap::new();
-    let Some(parsed) = crate::storage::load_section::<Value>(path, crate::storage::SECTION_SWITCHES)
+    let Some(parsed) = crate::storage::load_section::<Value>(path, crate::storage::KEY_SWITCHES)
     else {
         return Ok(result);
     };
@@ -106,7 +106,7 @@ fn write_switches_atomic(path: &Path, states: &HashMap<i64, bool>) -> Result<()>
     for (chat_id, enabled) in states {
         object.insert(chat_id.to_string(), json!(enabled));
     }
-    crate::storage::save_section(path, crate::storage::SECTION_SWITCHES, &Value::Object(object))
+    crate::storage::save_section(path, crate::storage::KEY_SWITCHES, &Value::Object(object))
         .with_context(|| format!("原子替换开关文件失败: {:?}", path))?;
     Ok(())
 }

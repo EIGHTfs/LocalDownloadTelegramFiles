@@ -35,7 +35,7 @@ impl UpdateInbox {
         let path = crate::storage::state_path_for(download_dir);
         let mut state = InboxState::default();
         if let Some(parsed) =
-            crate::storage::load_section::<Value>(&path, crate::storage::SECTION_INBOX)
+            crate::storage::load_section::<Value>(&path, crate::storage::KEY_INBOX)
         {
             state.offset = parsed.get("offset").and_then(Value::as_i64).unwrap_or(0);
             state.pending = parsed
@@ -182,7 +182,7 @@ fn flush_locked(path: &Path, state: &InboxState) -> bool {
         "pending": state.pending,
         "seen": sorted_seen,
     });
-    crate::storage::save_section(path, crate::storage::SECTION_INBOX, &body).is_ok()
+    crate::storage::save_section(path, crate::storage::KEY_INBOX, &body).is_ok()
 }
 
 #[cfg(test)]
@@ -246,13 +246,13 @@ mod tests {
         // 落盘的 seen 数组应被裁剪到窗口大小，且升序排序。
         let text = fs::read_to_string(crate::storage::state_path_for(&dir)).unwrap();
         let parsed: Value = serde_json::from_str(&text).unwrap();
-        let seen = parsed["inbox"]["seen"].as_array().unwrap();
+        let seen = parsed["state:inbox"]["seen"].as_array().unwrap();
         assert_eq!(seen.len(), SEEN_WINDOW);
         let ids: Vec<i64> = seen.iter().map(|v| v.as_i64().unwrap()).collect();
         assert!(ids.windows(2).all(|w| w[0] < w[1]), "seen 应按升序排列");
         assert_eq!(*ids.last().unwrap(), total);
         // offset = max_seen + 1 仍成立。
-        assert_eq!(parsed["inbox"]["offset"].as_i64().unwrap(), total + 1);
+        assert_eq!(parsed["state:inbox"]["offset"].as_i64().unwrap(), total + 1);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -71,7 +71,7 @@ fn invalid_entries_are_skipped() {
     let path = local_download_telegram_files::storage::state_path_for(&dir);
     fs::write(
         &path,
-        r#"{"switches":{"-100123":true,"not_a_number":true,"-100456":"yes"}}"#,
+        r#"{"state:switches":{"-100123":true,"not_a_number":true,"-100456":"yes"}}"#,
     )
     .expect("写混合文件失败");
     let store = SwitchStore::new(&dir);
@@ -91,6 +91,6 @@ fn atomic_write_leaves_valid_json() {
     let path = store.path();
     let raw = fs::read_to_string(path).expect("开关文件应存在");
     let parsed: serde_json::Value = serde_json::from_str(&raw).expect("落盘内容必须是合法 JSON");
-    assert_eq!(parsed["switches"].get("-100123").and_then(|v| v.as_bool()), Some(true));
-    assert_eq!(parsed["switches"].get("-100456").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(parsed["state:switches"].get("-100123").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(parsed["state:switches"].get("-100456").and_then(|v| v.as_bool()), Some(true));
 }

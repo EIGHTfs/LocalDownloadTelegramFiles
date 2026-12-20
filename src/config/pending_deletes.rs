@@ -128,7 +128,7 @@ pub fn now_unix_secs() -> i64 {
 // 需求意图：单条坏记录不应让整个清单失效，跳过即可；过期条目恢复时已无意义。
 fn read_pending_deletes(path: &Path) -> Result<Vec<PendingDelete>> {
     let Some(parsed) =
-        crate::storage::load_section::<serde_json::Value>(path, crate::storage::SECTION_PENDING_DELETES)
+        crate::storage::load_section::<serde_json::Value>(path, crate::storage::KEY_DELETES)
     else {
         return Ok(Vec::new());
     };
@@ -154,7 +154,7 @@ fn write_pending_deletes_atomic(path: &Path, entries: &[PendingDelete]) -> Resul
         fs::create_dir_all(parent)
             .with_context(|| format!("无法创建待删清单配置目录 {:?}", parent))?;
     }
-    crate::storage::save_section(path, crate::storage::SECTION_PENDING_DELETES, entries)
+    crate::storage::save_section(path, crate::storage::KEY_DELETES, entries)
         .with_context(|| format!("原子替换待删清单文件失败: {:?}", path))?;
     Ok(())
 }
@@ -186,7 +186,7 @@ mod tests {
         // 确认磁盘上也保留（重启恢复能捞到）
         let raw = fs::read_to_string(&path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(parsed["pending_deletes"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["state:deletes"].as_array().unwrap().len(), 1);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
