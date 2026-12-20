@@ -241,3 +241,35 @@ fn photo_fallback_name_has_jpg_extension() {
     assert_eq!(meta.name, "photo_AQADQtIxGxiC.jpg");
 }
 
+
+// 视频/动画/语音等无 file_name 时也要补后缀（与 photo 同一类问题，此前 video 漏补）。
+#[test]
+fn media_fallback_names_have_extensions() {
+    let uid = "AQADTR4AAs2xABcdefgh";
+    let cases: Vec<(&str, &str, &str)> = vec![
+        ("video", "video_AQADTR4AAs2x.mp4", "mp4"),
+        ("animation", "animation_AQADTR4AAs2x.mp4", "mp4"),
+        ("video_note", "video_note_AQADTR4AAs2x.mp4", "mp4"),
+        ("audio", "audio_AQADTR4AAs2x.mp3", "mp3"),
+        ("voice", "voice_AQADTR4AAs2x.ogg", "ogg"),
+    ];
+    for (kind, expected, _ext) in cases {
+        let msg = serde_json::json!({
+            kind: {"file_id": "F", "file_unique_id": uid, "file_size": 100},
+            "chat": {"id": -100, "title": "群"}
+        });
+        let meta = extract_file_meta(&msg).unwrap();
+        assert_eq!(meta.name, expected, "{} 应有正确后缀", kind);
+    }
+}
+
+// document 本应自带 file_name；真缺失时保持裸名，不臆造扩展名。
+#[test]
+fn document_without_file_name_keeps_bare_name() {
+    let msg = serde_json::json!({
+        "document": {"file_id": "F", "file_unique_id": "AQADTR4AAs2xABcdefgh", "file_size": 100},
+        "chat": {"id": -100, "title": "群"}
+    });
+    let meta = extract_file_meta(&msg).unwrap();
+    assert_eq!(meta.name, "document_AQADTR4AAs2x");
+}

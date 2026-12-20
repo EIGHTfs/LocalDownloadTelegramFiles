@@ -19,6 +19,22 @@ const FILE_KINDS: [&str; 7] = [
     "photo",
 ];
 
+// 无 file_name 时的默认后缀：Telegram 除 document 外，多数媒体节点不带 file_name。
+// 为什么必须补：不补后缀时文件名是 "video_<uid>"/"animation_<uid>" 这种裸名，
+// 在文件管理器里显示为"未知类型"，也无法按类型筛选/直接用播放器打开。
+// 与 photo 当初补 .jpg 是同一类问题；这里把各媒体类型的后缀集中到一处，
+// 避免以后新增类型又漏补（此前 video 就是漏的那一个）。
+// document 不猜后缀：它本应自带 file_name，真缺失时保持裸名，不臆造扩展名。
+fn fallback_extension(kind: &str) -> Option<&'static str> {
+    match kind {
+        "photo" => Some("jpg"),
+        "video" | "animation" | "video_note" => Some("mp4"),
+        "audio" => Some("mp3"),
+        "voice" => Some("ogg"),
+        _ => None,
+    }
+}
+
 // 从一条消息里提取首个文件的元数据（file_id / file_unique_id / 文件名）。
 // 需求：不同媒体类型结构不同，photo 是尺寸数组，取最后一个（最高分辨率）。
 // 思路：按 FILE_KINDS 顺序找首个命中项；file_unique_id 缺失时用 file_id 兜底，
@@ -42,12 +58,14 @@ pub fn extract_file_meta(message: &Value) -> Option<FileMeta> {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| {
-                // Telegram photo 消息没有 file_name，且内容固定是 JPEG；
-                // fallback 名字补 .jpg 后缀，避免下载文件在文件管理器里显示为"未知类型"。
-                if kind == "photo" {
-                    format!("{}_{}.jpg", kind, &file_unique_id[..file_unique_id.len().min(12)])
-                } else {
-                    format!("{}_{}", kind, &file_unique_id[..file_unique_id.len().min(12)])
+                // Telegram 除 document 外多数媒体消息不带 file_name（photo/video/animation 等）。
+                // 为什么必须补后缀：不补时文件名是 "video_<uid>" 裸名，文件管理器显示"未知类型"、
+                // 也无法按类型筛选/直接用播放器打开。与 photo 当初补 .jpg 是同一类问题。
+                // 集中到 fallback_extension 按类型映射，避免新增类型又漏补（video 曾漏补）。
+                let short_uid = &file_unique_id[..file_unique_id.len().min(12)];
+                match fallback_extension(kind) {
+                    Some(ext) => format!("{}_{}.{}", kind, short_uid, ext),
+                    None => format!("{}_{}", kind, short_uid),
                 }
             });
         // Bot API 视角的文件大小：视频/文档节点里有 file_size，photo 没有。
