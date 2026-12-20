@@ -66,35 +66,42 @@ pub struct Notifier {
     pub delete_original: bool,
 }
 
+// 文件名统一用 <code> 包住：既防 Telegram 把 "V2.zip" 之类当域名加链接下划线，
+// 又方便用户复制。内容做 HTML 转义，避免文件名里的 & < > " 破坏 HTML 结构。
+fn code(text: &str) -> String {
+    format!("<code>{}</code>", crate::api::escape_html(text))
+}
+
 fn render_read(payload: &NotifyPayload) -> String {
-    format!("📥 已读取消息: {}", payload.file_name)
+    format!("📥 已读取消息: {}", code(&payload.file_name))
 }
 
 fn render_queued(payload: &NotifyPayload) -> String {
-    format!("📥 已添加下载: {}", payload.file_name)
+    format!("📥 已添加下载: {}", code(&payload.file_name))
 }
 
 fn render_completed(payload: &NotifyPayload) -> String {
-    format!("已完成下载: {}", payload.file_name)
+    format!("已完成下载: {}", code(&payload.file_name))
 }
 
 fn render_failed(payload: &NotifyPayload) -> String {
-    format!("下载失败，消息已保留待重试: {}", payload.file_name)
+    format!("下载失败，消息已保留待重试: {}", code(&payload.file_name))
 }
 
 fn render_manual_large(payload: &NotifyPayload) -> String {
-    let mut text = format!("⚠️ 需要手动下载: {}", payload.file_name);
+    let mut text = format!("⚠️ 需要手动下载: {}", code(&payload.file_name));
     if let Some(url) = &payload.url {
-        text.push_str(&format!("\n链接: {}", url));
+        // URL 只转义不包 code：保持可点击；<code> 里的链接 Telegram 不会自动识别。
+        text.push_str(&format!("\n链接: {}", crate::api::escape_html(url)));
     }
     if let Some(reason) = &payload.reason {
-        text.push_str(&format!("\n原因: {}", reason));
+        text.push_str(&format!("\n原因: {}", crate::api::escape_html(reason)));
     }
     text
 }
 
 pub fn render_duplicate(payload: &NotifyPayload) -> String {
-    format!("⏭️ 文件已下载/处理中，跳过重复: {}", payload.file_name)
+    format!("⏭️ 文件已下载/处理中，跳过重复: {}", code(&payload.file_name))
 }
 
 // 静态注册表：编译期确定，函数指针无虚表、无堆分配。
@@ -281,19 +288,21 @@ fn take_expired_buckets() -> Vec<(BucketKey, Bucket)> {
     expired.into_iter().filter_map(|key| guard.remove(&key).map(|b| (key, b))).collect()
 }
 
-// 汇总渲染：标题 + 每行「- 文件名 (大小MB)」。
-// 需求：窗口聚合把 N 条压成 1 条，避免一次转发几百个文件时刷屏并撞单群限流。
+// 汇总渲染：标题 + 每行「- 文件名 (大小MB)」，整行用 <code> 包住。
+// 需求：① 窗口聚合把 N 条压成 1 条避免刷屏；② 文件名带点号会被 Telegram 当域名加下划线，
+//       整行包 code 既防误链接，又方便用户一键复制整行。
 fn render_batch(headline: &str, items: &[NotifyPayload]) -> String {
     let mut text = headline.replace("{count}", &items.len().to_string());
     for item in items {
-        match item.size_bytes {
-            Some(bytes) => text.push_str(&format!(
-                "\n- {} ({:.1}MB)",
+        let line = match item.size_bytes {
+            Some(bytes) => format!(
+                "- {} ({:.1}MB)",
                 item.file_name,
                 bytes as f64 / 1024.0 / 1024.0
-            )),
-            None => text.push_str(&format!("\n- {}", item.file_name)),
-        }
+            ),
+            None => format!("- {}", item.file_name),
+        };
+        text.push_str(&format!("\n{}", code(&line)));
     }
     text
 }
@@ -535,7 +544,30 @@ mod tests {
         let items = vec![payload("a.zip"), payload("b.rar")];
         let text = render_batch("📥 已添加 {count} 个下载：", &items);
         assert!(text.starts_with("📥 已添加 2 个下载："));
-        assert!(text.contains("\n- a.zip (10.0MB)"));
-        assert!(text.contains("\n- b.rar (10.0MB)"));
+        // 整行包 code：防 Telegram 把 a.zip 当域名加下划线，且方便复制。
+        assert!(text.contains("\n<code>- a.zip (10.0MB)</code>"));
+        assert!(text.contains("\n<code>- b.rar (10.0MB)</code>"));
+    }
+
+    #[test]
+    fn single_render_wraps_file_name_in_code() {
+        let text = render_completed(&payload("V2.zip"));
+        assert_eq!(text, "已完成下载: <code>V2.zip</code>");
+    }
+
+    #[test]
+    fn render_escapes_html_special_chars_in_file_name() {
+        // 文件名含 & < > " 时必须转义，否则 HTML parse_mode 会拒发或破坏结构。
+        let text = render_completed(&payload("a&b<c>d\"e.zip"));
+        assert_eq!(
+            text,
+            "已完成下载: <code>a&amp;b&lt;c&gt;d&quot;e.zip</code>"
+        );
+    }
+
+    #[test]
+    fn batch_render_escapes_special_chars() {
+        let text = render_batch("✅ 已完成 {count} 个：", &[payload("x&y.zip")]);
+        assert!(text.contains("<code>- x&amp;y.zip (10.0MB)</code>"));
     }
 }

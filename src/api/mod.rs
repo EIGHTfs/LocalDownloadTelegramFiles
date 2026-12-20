@@ -264,7 +264,8 @@ pub async fn send_status_with_ttl(
     text: &str,
     ttl_secs: u64,
 ) -> Result<i64> {
-    let message_id = send_message(client, base, chat_id, text, reply_to).await?;
+    // 通知文案含文件名（可能带点号被 Telegram 误识别成链接），走 HTML parse_mode。
+    let message_id = send_message_html(client, base, chat_id, text, reply_to).await?;
     if ttl_secs == 0 {
         return Ok(message_id);
     }
@@ -302,7 +303,8 @@ pub async fn send_self_destruct_hint(
         tracing::info!(?kind, "去重提示按策略跳过发送（TTL=0）");
         return Ok(());
     }
-    let message_id = send_message(client, base, chat_id, text, reply_to).await?;
+    // 去重提示文案来自 notify::render_duplicate（文件名用 <code> 包住防误链接），走 HTML。
+    let message_id = send_message_html(client, base, chat_id, text, reply_to).await?;
     let store = PendingDeleteStore::global();
     let delete_at = now_unix_secs() + ttl_secs;
     if let Err(err) = store.add(PendingDelete { chat_id, message_id, delete_at }) {
@@ -417,6 +419,49 @@ pub async fn register_bot_commands(client: &reqwest::Client, base: &str) -> Resu
 
 // 需求：/mychatid 回复、下载状态回复（已添加/已完成/跳过重复）都走这里。
 // 思路：reply_to 为 Some 时挂到原消息下，状态回复一眼能对应到哪个转发文件。
+// 发一条 HTML 格式消息：用于文件名含点号的场景，防止 Telegram 把 "V2.zip" 之类
+// 自动识别成域名链接（蓝色下划线，看着乱且容易误点）。文件名用 <code> 包住即可避免。
+// 需求：只通知类消息用 HTML；命令回复走纯文本 send_message，避免特殊字符破坏解析。
+pub async fn send_message_html(
+    client: &reqwest::Client,
+    base: &str,
+    chat_id: i64,
+    text: &str,
+    reply_to: Option<i64>,
+) -> Result<i64> {
+    let url = format!("{}/sendMessage", base);
+    let mut body = json!({
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+    });
+    if let Some(message_id) = reply_to {
+        body["reply_to_message_id"] = json!(message_id);
+    }
+    let parsed = telegram_post(client, &url, &body, "sendMessage", chat_id).await?;
+    parsed
+        .get("result")
+        .and_then(|r| r.get("message_id"))
+        .and_then(Value::as_i64)
+        .context("sendMessage 响应缺少 message_id")
+}
+
+// HTML 文本转义：文件名/URL 里的 & < > " 必须转义，否则会破坏 HTML 结构导致 Telegram 拒发。
+// 需求：消息走 parse_mode=HTML 后，所有动态插入的内容都要转义。
+pub fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub async fn send_message(
     client: &reqwest::Client,
     base: &str,
