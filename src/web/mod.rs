@@ -3,6 +3,7 @@
 // 设计：axum Router + Bearer token 中间件；WebState 从 AppState clone 需要的 Arc，零复制；
 //       DTO 把内部状态转成显示结构，避免 expose 内部格式绑死客户端。
 
+pub mod actions;
 pub mod auth;
 pub mod dto;
 pub mod handlers;

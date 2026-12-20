@@ -3,7 +3,14 @@
 //       安卓端以后连同一 API，字段稳定是第一位的。
 // 设计：所有字段用 serde Serialize，文件名已经过脱敏（内部 meta.name 是显示名）。
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+// 阶段2 写操作请求体。
+#[derive(Debug, Deserialize)]
+pub struct SwitchWriteRequest {
+    pub chat_id: i64,
+    pub enabled: bool,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HealthView {
@@ -48,4 +55,17 @@ pub struct ResolverView {
 #[derive(Debug, Serialize)]
 pub struct ErrorView {
     pub error: String,
+}
+
+// 阶段2 写操作结果。
+#[derive(Debug, Serialize)]
+pub struct SwitchWriteView {
+    pub chat_id: i64,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReloadView {
+    pub sites: usize,
+    pub degraded: bool,
 }

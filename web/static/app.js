@@ -1,5 +1,4 @@
-(function () {
-  "use strict";
+"use strict";
   var KEY = "tgdl_web_token";
   var token = localStorage.getItem(KEY) || "";
   var timer = null;
@@ -36,6 +35,23 @@
       return resp.json();
     });
   }
+  // 阶段2：POST 请求（WEB_TOKEN 即管理员）。
+  function apiPost(path, body) {
+    return fetch(path, {
+      method: "POST",
+      headers: { "Authorization": "Bearer " + token, "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined
+    }).then(function (resp) {
+      if (resp.status === 401) { throw new Error("token 无效"); }
+      if (!resp.ok) { return resp.text().then(function (t) { throw new Error("操作失败 " + resp.status + ": " + t); }); }
+      return resp.json();
+    });
+  }
+  function showAction(msg, isError) {
+    var el = $("actionMsg");
+    el.textContent = msg;
+    el.style.color = isError ? "var(--err)" : "var(--ok)";
+  }
 
   function renderTasks(items) {
     var body = $("taskBody");
@@ -67,9 +83,22 @@
     var body = $("switchBody");
     if (!items.length) { body.innerHTML = '<div class="empty">暂无按群开关记录</div>'; return; }
     body.innerHTML = items.map(function (s) {
+      var label = s.enabled ? "关闭" : "开启";
       return '<div class="kv"><span class="k">' + esc(s.chat_id) + "</span>" +
-        '<span class="v ' + (s.enabled ? "on" : "off") + '">' + (s.enabled ? "开启" : "关闭") + "</span></div>";
+        '<span class="v ' + (s.enabled ? "on" : "off") + '">' + (s.enabled ? "开启" : "关闭") + "</span>" +
+        '<button type="button" style="padding:2px 10px;min-height:28px;font-size:12px" onclick="toggleSwitch(' + s.chat_id + ',' + !s.enabled + ')">' + label + "</button></div>";
     }).join("");
+  }
+  // 阶段2：切换群开关（全局函数供 onclick 使用）。
+  function toggleSwitch(chatId, enabled) {
+    apiPost("/api/switch", { chat_id: chatId, enabled: enabled })
+      .then(function () { showAction("已" + (enabled ? "开启" : "关闭") + "群 " + chatId + " 的自动下载"); refresh(); })
+      .catch(function (err) { showAction(err.message, true); });
+  }
+  function reloadResolvers() {
+    apiPost("/api/reload", null)
+      .then(function (r) { showAction("解析站已重载：" + r.sites + " 个站点" + (r.degraded ? "（配置损坏，已保留旧配置）" : "")); refresh(); })
+      .catch(function (err) { showAction(err.message, true); });
   }
 
   function renderResolvers(items) {
@@ -133,6 +162,9 @@
   $("tokenInput").addEventListener("keydown", function (e) { if (e.key === "Enter") $("connectBtn").click(); });
   $("refreshBtn").addEventListener("click", refresh);
   $("disconnectBtn").addEventListener("click", logout);
+  $("reloadBtn").addEventListener("click", reloadResolvers);
+  // onclick 内联调用需要全局可见。
+  window.toggleSwitch = toggleSwitch;
 
   if (token) { start(); } else { $("gate").hidden = false; }
-})();
+

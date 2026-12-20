@@ -6,7 +6,7 @@ use crate::web::handlers;
 use crate::web::state::WebState;
 use axum::middleware::from_fn_with_state;
 use axum::response::Html;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 
 // 单文件静态页：HTML/JS 用 include_str! 编译进二进制，零外部文件部署、零新增依赖。
@@ -34,6 +34,9 @@ pub fn router(state: WebState, token: String) -> Router {
         .route("/api/stats", get(handlers::stats))
         .route("/api/switches", get(handlers::switches))
         .route("/api/resolvers", get(handlers::resolvers))
+        // 阶段2 写操作：WEB_TOKEN 即管理员，同一 Bearer 中间件保护。
+        .route("/api/switch", post(handlers::set_switch))
+        .route("/api/reload", post(handlers::reload_resolvers))
         .layer(from_fn_with_state(token, bearer_auth));
     // / 提供静态页；用 respond_early 无需额外依赖，Html 自带 text/html content-type。
     Router::new()

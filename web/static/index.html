@@ -185,12 +185,13 @@
       </section>
       <div>
         <section class="panel" style="margin-bottom:24px">
-          <h2>按群开关</h2>
+          <h2>按群开关 <span style="color:var(--text-dim);font-weight:400;font-size:12px">点按钮切换</span></h2>
           <div class="body" id="switchBody"><div class="empty">加载中…</div></div>
         </section>
         <section class="panel">
-          <h2>解析站</h2>
+          <h2>解析站 <button id="reloadBtn" type="button" style="float:right;padding:4px 10px;min-height:30px;font-size:12px">重载配置</button></h2>
           <div class="body" id="resolverBody"><div class="empty">加载中…</div></div>
+          <div class="err-msg" id="actionMsg" style="padding:0 20px"></div>
         </section>
       </div>
     </div>

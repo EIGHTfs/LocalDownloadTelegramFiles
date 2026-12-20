@@ -165,3 +165,59 @@ async fn stats_counts_mixed_task_state_types() {
     assert_eq!(body["failed_count"], 1, "failed 应计入");
     handle.abort();
 }
+
+// 阶段2：写端点需 token；switch/reload 正常变更并返回 JSON。
+#[tokio::test]
+async fn write_endpoints_require_token_and_work() {
+    let state = test_state();
+    let (base, handle) = spawn_test_server(state, "t").await;
+    let client = reqwest::Client::new();
+
+    // 无 token → 401
+    let resp = client
+        .post(format!("{}/api/switch", base))
+        .json(&serde_json::json!({"chat_id": -100123, "enabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 带 token 切换开关 → 200，返回 enabled=true
+    let resp = client
+        .post(format!("{}/api/switch", base))
+        .header("authorization", "Bearer t")
+        .json(&serde_json::json!({"chat_id": -100123, "enabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["chat_id"], -100123);
+
+    // 查询确认状态已变（switches 端点可见）
+    let resp = client
+        .get(format!("{}/api/switches", base))
+        .header("authorization", "Bearer t")
+        .send()
+        .await
+        .unwrap();
+    let list: serde_json::Value = resp.json().await.unwrap();
+    let found = list.as_array().unwrap().iter()
+        .find(|item| item["chat_id"] == -100123).unwrap();
+    assert_eq!(found["enabled"], true);
+
+    // reload → 200，返回 sites/degraded
+    let resp = client
+        .post(format!("{}/api/reload", base))
+        .header("authorization", "Bearer t")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(body["sites"].is_u64());
+    assert!(body["degraded"].is_boolean());
+
+    handle.abort();
+}

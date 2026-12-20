@@ -65,7 +65,7 @@ WEB_TOKEN=<长随机串>  # 必填；没配就不启动 HTTP server
 
 1. **阶段 1（本轮）**：只读 API + token 认证 + 单文件静态页（`web/static/index.html`，
    `include_str!` 编译进二进制，浏览器输入 token 存 localStorage，5 端点仪表盘，5 秒轮询）
-2. 阶段 2：服务层抽取，网页/API 共用命令逻辑（switch/dedup/reload 从 Telegram 命令抽成服务函数）
+2. 阶段 2（✅ 已完成 0.8.1）：服务层 actions.rs + POST /api/switch、/api/reload（WEB_TOKEN 即管理员）；dedup 手动清理因需 Telegram 身份未开放
 3. 阶段 3：静态页（web/static/）+ 安卓端连同一 API；实时进度可考虑 WebSocket（先轮询够用）
 
 ## 风险

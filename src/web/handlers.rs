@@ -121,3 +121,31 @@ pub async fn resolvers(State(state): State<WebState>) -> Json<Vec<ResolverView>>
             .collect(),
     )
 }
+
+// ===== 阶段2 写操作（WEB_TOKEN 即管理员）=====
+
+// 切换某群自动下载开关。
+pub async fn set_switch(
+    State(state): State<WebState>,
+    axum::Json(request): axum::Json<crate::web::dto::SwitchWriteRequest>,
+) -> axum::response::Result<axum::Json<crate::web::dto::SwitchWriteView>> {
+    let enabled = crate::web::actions::set_switch(&state, request.chat_id, request.enabled)
+        .map_err(|err| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                format!("切换开关失败: {err}"),
+            )
+        })?;
+    Ok(axum::Json(crate::web::dto::SwitchWriteView {
+        chat_id: request.chat_id,
+        enabled,
+    }))
+}
+
+// 热重载解析站配置。
+pub async fn reload_resolvers(
+    State(state): State<WebState>,
+) -> axum::Json<crate::web::dto::ReloadView> {
+    let (sites, degraded) = crate::web::actions::reload_resolvers(&state);
+    axum::Json(crate::web::dto::ReloadView { sites, degraded })
+}
