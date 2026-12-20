@@ -226,12 +226,22 @@ impl DownloadCoordinator {
 
     // 到期可重试的任务（pending 里锁已失效且 retry_at <= now）。
     // 需求：失败任务不能等 Telegram 新消息触发才恢复；后台 tick 周期扫描这里重新投递。
+    // 优化（按成本从低到高）：先在锁内用纯内存的时间判断筛出到期项并只 clone 这些，
+    // 再 drop 锁，最后才对到期项做 lock_alive 的磁盘 IO（读 pid 文件 + stat /proc）。
+    // 否则会对大量未到期任务白做 syscall（原实现先 clone 整表再逐个 lock_alive）。
     pub fn due_retry_tasks(&self, now: i64) -> Vec<PendingTask> {
-        let pending = self.pending.lock().ok().map(|g| g.clone()).unwrap_or_default();
-        pending
-            .into_values()
-            .filter(|task| !self.lock_alive(&task.file_unique_id))
+        let guard = match self.pending.lock() {
+            Ok(guard) => guard,
+            Err(err) => err.into_inner(),
+        };
+        let due: Vec<PendingTask> = guard
+            .values()
             .filter(|task| task.retry_at == 0 || task.retry_at <= now)
+            .cloned()
+            .collect();
+        drop(guard); // 尽早释放 pending 锁，避免持锁做磁盘 IO 阻塞新任务入队。
+        due.into_iter()
+            .filter(|task| !self.lock_alive(&task.file_unique_id))
             .collect()
     }
 
@@ -323,6 +333,35 @@ mod tests {
             size: None,
             retry_at: 0,
         }
+    }
+
+    #[test]
+    fn due_retry_tasks_only_returns_due_and_unlocked() {
+        let (coordinator, dir) = temp_coordinator("due_retry");
+        let now = now_unix_secs();
+
+        // 未到期：retry_at 在未来，即使锁失效也不该返回。
+        let future = task("UID_FUTURE");
+        coordinator.try_acquire(&future);
+        coordinator.mark_failed("UID_FUTURE"); // 释放锁
+        coordinator.set_retry_at("UID_FUTURE", 3600); // 明确设到未来
+
+        // 到期且锁失效：应返回。先 mark_failed 释放锁，再把 retry_at 改到过去
+        // （mark_failed 内部会设未来退避，故顺序不能反）。
+        let due = task("UID_DUE");
+        coordinator.try_acquire(&due);
+        coordinator.mark_failed("UID_DUE");
+        coordinator.set_retry_at("UID_DUE", -10);
+
+        // 到期但锁还在（原地重试中）：不该返回。
+        let locked = task("UID_LOCKED");
+        coordinator.try_acquire(&locked);
+        coordinator.set_retry_at("UID_LOCKED", -10); // 已过期
+
+        let result = coordinator.due_retry_tasks(now);
+        let ids: Vec<&str> = result.iter().map(|task| task.file_unique_id.as_str()).collect();
+        assert_eq!(ids, vec!["UID_DUE"], "只返回到期且锁失效的任务");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
