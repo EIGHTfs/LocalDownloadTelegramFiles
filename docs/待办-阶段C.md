@@ -12,7 +12,7 @@
 - `/help` 已挪到白名单校验之后——只有授权群才响应，避免非白名单群触发 bot 回执。
 - 已测试：编译通过、0 warning。
 
-## C3. 显式任务状态机（核心重构，风险最高）
+## C3. 显式任务状态机（✅ 已完成 0.8.0，见 20261221-C3显式状态机C4状态键统一-设计.MD）
 
 当前状态分散：state.json 的 tasks 分节存 done/direct_link/downloading + pending/retry_at，
 inbox 有 offset/pending/seen，没有统一的显式状态。
@@ -21,7 +21,7 @@ inbox 有 offset/pending/seen，没有统一的显式状态。
 必须定义不变量并 grep 全部消费方（state-lifecycle-invariants）。
 **此前用户多次强调"不动状态机"，此项默认不做，需明确推翻旧约束才启动。**
 
-## C4. 状态键前缀统一（低价值，可与 C3 一起做）
+## C4. 状态键前缀统一（✅ 已完成 0.8.0，与 C3 一并落地）
 
 提案键：`cursor:{bot_id}` / `file:{uid}` / `task:{chat}:{msg}:{uid}` / `switch:{chat}` /
 `dedup:{chat}` / `dedup_pending:{chat}:{uid}` / `delete:{chat}:{msg}` / `resolver:{resolver_id}`。
