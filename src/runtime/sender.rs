@@ -15,23 +15,6 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
         return false;
     };
 
-    // /help：回执命令清单（与启动时 setMyCommands 注册的内容一致）。
-    if let Some(text) = msg.get("text").and_then(|v| v.as_str()) {
-        if text.trim().split_whitespace().next().unwrap_or("").split('@').next().unwrap_or("") == "/help" {
-            let help_text = "可用命令：\n/help 查看帮助\n/mychatid 查看当前聊天 ID\n/switch on|off|status 按群开关自动下载\n/dedup 去重清理；on|off|status 自动去重开关\n/reload 热重载解析站配置（管理员）";
-            let client = state.bot_api_client.clone();
-            let base = state.config.base.clone();
-            tokio::spawn(async move {
-                if let Err(err) = api::send_ephemeral_status(
-                    &client, &base, chat_id, Some(message_id), help_text, StatusReplyKind::SwitchCommand,
-                ).await {
-                    tracing::warn!(error = %err, "发送 /help 回执失败");
-                }
-            }.instrument(tracing::info_span!("help_command", chat_id, message_id)));
-            return false;
-        }
-    }
-
     // /mychatid 命令：回复当前 chat id，方便使用者把群加入白名单。
     if let Some(text) = msg.get("text").and_then(|v| v.as_str()) {
         if text.trim().starts_with("/mychatid") {
@@ -55,6 +38,24 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
     if !state.config.allowed_chats.contains(&chat_id) {
         tracing::debug!(chat_id, "群不在白名单，跳过");
         return false;
+    }
+
+    // /help：回执命令清单（与启动时 setMyCommands 注册的内容一致）。
+    // 放在白名单校验之后：只有授权群才响应，避免非白名单群触发 bot 回执。
+    if let Some(text) = msg.get("text").and_then(|v| v.as_str()) {
+        if text.trim().split_whitespace().next().unwrap_or("").split('@').next().unwrap_or("") == "/help" {
+            let help_text = "可用命令：\n/help 查看帮助\n/mychatid 查看当前聊天 ID\n/switch on|off|status 按群开关自动下载\n/dedup 去重清理；on|off|status 自动去重开关\n/reload 热重载解析站配置（管理员）";
+            let client = state.bot_api_client.clone();
+            let base = state.config.base.clone();
+            tokio::spawn(async move {
+                if let Err(err) = api::send_ephemeral_status(
+                    &client, &base, chat_id, Some(message_id), help_text, StatusReplyKind::SwitchCommand,
+                ).await {
+                    tracing::warn!(error = %err, "发送 /help 回执失败");
+                }
+            }.instrument(tracing::info_span!("help_command", chat_id, message_id)));
+            return false;
+        }
     }
 
     // /switch 指令：仅白名单群可用，且必须在文件处理之前。
@@ -565,4 +566,3 @@ async fn handle_dedup_command(
     api::send_ephemeral_status(client, base, chat_id, Some(message_id), &reply, StatusReplyKind::DedupNotice).await?;
     Ok(())
 }
-
