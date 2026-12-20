@@ -4,7 +4,7 @@
 // 思路：tokio::spawn fire-and-forget；状态更新与删消息都在任务内完成；主循环只派发。
 
 use local_download_telegram_files::notify::{self, NotifyEvent, NotifyPayload, NotifySender};
-use local_download_telegram_files::{api, config::{Config, ResolverSite}, dedup, large_file};
+use local_download_telegram_files::{api, config::{Config, ResolverSite}, dedup, download};
 use std::time::Duration;
 
 // spawn 内原地重试次数：失败任务不立刻出队掉到 ticker 队尾，而是在本 task 内退避重试。
@@ -23,7 +23,7 @@ pub fn spawn_task(
     resolver_client: Arc<reqwest::Client>,
     config: Arc<Config>,
     resolver_sites: Vec<ResolverSite>,
-    health: Arc<large_file::ResolverHealth>,
+    health: Arc<download::ResolverHealth>,
     coordinator: Arc<dedup::DownloadCoordinator>,
     task: dedup::PendingTask,
     save_path: PathBuf,
@@ -63,11 +63,11 @@ pub fn spawn_task(
             // 下载成功后按注册表删原消息；失败时保留消息供用户重试。
             // 有公开链接的失败走 ManualLargeFile（发可点击链接），否则走 Failed。
             let (event, url, reason) = match &outcome {
-                large_file::DownloadOutcome::Downloaded(_) => (NotifyEvent::Completed, None, None),
-                large_file::DownloadOutcome::NeedsManual { url, reason } if url.is_some() => {
+                download::DownloadOutcome::Downloaded(_) => (NotifyEvent::Completed, None, None),
+                download::DownloadOutcome::NeedsManual { url, reason } if url.is_some() => {
                     (NotifyEvent::ManualLargeFile, url.clone(), Some(reason.clone()))
                 }
-                large_file::DownloadOutcome::NeedsManual { reason, .. } => {
+                download::DownloadOutcome::NeedsManual { reason, .. } => {
                     (NotifyEvent::Failed, None, Some(reason.clone()))
                 }
             };
@@ -108,12 +108,12 @@ async fn process_task(
     resolver_client: &reqwest::Client,
     config: &Config,
     resolver_sites: &[ResolverSite],
-    health: &large_file::ResolverHealth,
+    health: &download::ResolverHealth,
     coordinator: &dedup::DownloadCoordinator,
     task: &dedup::PendingTask,
     save_path: &std::path::Path,
     resume: bool,
-) -> large_file::DownloadOutcome {
+) -> download::DownloadOutcome {
     // 群名自动获取：任务里没带 username（如旧状态记录）时按 chat_id 用 getChat 查一次。
     let chat_username = match task.chat_username.clone() {
         Some(name) => name,
@@ -134,7 +134,7 @@ async fn process_task(
     let mut attempt = 0u32;
     let mut current_resume = resume;
     let outcome = loop {
-        let result = large_file::download(
+        let result = download::download(
             client,
             resolver_client,
             &config.base,
@@ -153,10 +153,10 @@ async fn process_task(
         )
         .await;
         let failure_reason = match result {
-            Ok(large_file::DownloadOutcome::Downloaded(size)) => {
-                break large_file::DownloadOutcome::Downloaded(size)
+            Ok(download::DownloadOutcome::Downloaded(size)) => {
+                break download::DownloadOutcome::Downloaded(size)
             }
-            Ok(large_file::DownloadOutcome::NeedsManual { url, reason }) => {
+            Ok(download::DownloadOutcome::NeedsManual { url, reason }) => {
                 // 已解析失败：保留 url/reason 供最后兜底
                 (url, reason)
             }
@@ -168,7 +168,7 @@ async fn process_task(
         attempt += 1;
         if attempt > INLINE_RETRY_ATTEMPTS {
             // 重试耗尽：返回最后一次失败，由下面 mark_failed 释放锁交给 ticker。
-            break large_file::DownloadOutcome::NeedsManual {
+            break download::DownloadOutcome::NeedsManual {
                 url: failure_reason.0,
                 reason: failure_reason.1,
             };
@@ -183,15 +183,15 @@ async fn process_task(
     // 返回完整 outcome（而非 bool）：调用方要据 url 是否存在区分
     // "普通失败"与"有公开链接可手动下载"，两者发不同通知。
     match outcome {
-        large_file::DownloadOutcome::Downloaded(size) => {
+        download::DownloadOutcome::Downloaded(size) => {
             tracing::info!(size_bytes = size, "下载完成");
             coordinator.mark_done(&task.file_unique_id);
-            large_file::DownloadOutcome::Downloaded(size)
+            download::DownloadOutcome::Downloaded(size)
         }
-        large_file::DownloadOutcome::NeedsManual { url, reason } => {
+        download::DownloadOutcome::NeedsManual { url, reason } => {
             tracing::warn!(reason = %reason, url = url.as_deref().unwrap_or(""), "下载失败，保留消息待手动处理");
             coordinator.mark_failed(&task.file_unique_id);
-            large_file::DownloadOutcome::NeedsManual { url, reason }
+            download::DownloadOutcome::NeedsManual { url, reason }
         }
     }
 }

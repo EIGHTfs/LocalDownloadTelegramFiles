@@ -1,6 +1,6 @@
 use local_download_telegram_files::config::Config;
 use local_download_telegram_files::{
-    api, dedup, dedup_store, inbox, large_file, resolver_store, switches,
+    api, dedup, dedup_store, inbox, download, resolver_store, switches,
 };
 use std::sync::Arc;
 // 运行时模块：共享状态 + 启动恢复 + 长轮询主循环。
@@ -19,7 +19,7 @@ pub struct AppState {
     pub resolver_client: Arc<reqwest::Client>,
     pub config: Arc<Config>,
     pub coordinator: Arc<dedup::DownloadCoordinator>,
-    pub health: Arc<large_file::ResolverHealth>,
+    pub health: Arc<download::ResolverHealth>,
     // 按群自动下载开关：默认关闭，白名单群需管理员 /switch on 才下载。
     pub switches: Arc<switches::SwitchStore>,
     // 消息收件箱：update 先落盘再推进 offset，崩溃/重启不丢消息。
@@ -38,7 +38,7 @@ impl AppState {
         config: Config,
         resolver_store: resolver_store::ResolverStore,
         coordinator: dedup::DownloadCoordinator,
-        health: large_file::ResolverHealth,
+        health: download::ResolverHealth,
         switch_store: switches::SwitchStore,
         inbox: inbox::UpdateInbox,
         dedup_store: dedup_store::DedupStore,
@@ -60,7 +60,7 @@ impl AppState {
     pub async fn from_config(config: Config) -> anyhow::Result<Self> {
         // 下载并发闸门按配置初始化（Bot API 与 curl 两个通道各自计数）。
         api::init_bot_api_download_gate(config.bot_api_download_concurrency);
-        large_file::init_download_concurrency(config.curl_download_concurrency);
+        download::init_download_concurrency(config.curl_download_concurrency);
         let mut builder = reqwest::Client::builder()
             .timeout(config.client_timeout)
             .connect_timeout(config.client_connect_timeout);
@@ -96,7 +96,7 @@ impl AppState {
             .build()
             .map_err(|err| anyhow::anyhow!("构建解析站直连客户端失败: {}", err))?;
         let coordinator = dedup::DownloadCoordinator::new(&config.download_dir);
-        let health = large_file::ResolverHealth::default();
+        let health = download::ResolverHealth::default();
         // 解析站配置：启动时载入内存，之后由 /reload 命令热更新（不必重启）。
         let resolver_store = resolver_store::ResolverStore::new(None);
         // 全部运行状态统一存 download_dir/state.json（分节）：

@@ -138,7 +138,7 @@ async fn verify_unmarked_complete_part(
     false
 }
 
-// 文件体下载：流式写 .part + 断点续传 + 原子提交（复用 large_file 的 finish_download）。
+// 文件体下载：流式写 .part + 断点续传 + 原子提交（复用 download 的 finish_download）。
 // 需求：Bot API 通道此前无续传（全量进内存后覆盖写），断流重试从头来；改为与解析站通道
 //       统一的 .part 命名与提交流程。只改下载链路，不动状态机/调度。
 // 思路：每次尝试重新 getFile（file_path 可能过期）→ 读 .part 长度 → 带 Range 请求 →
@@ -153,7 +153,7 @@ pub async fn download_file(
     const MAX_ATTEMPTS: u32 = 5;
     const STREAM_FLUSH_INTERVAL: u64 = 4 * 1024 * 1024;
 
-    let part_path = crate::large_file::part_path_for(save_path);
+    let part_path = crate::download::part_path_for(save_path);
 
     for inner_attempt in 1..=MAX_ATTEMPTS {
         // 每次尝试都重新 getFile，不跨重试复用可能过期的 file_path。
@@ -178,7 +178,7 @@ pub async fn download_file(
 
         // 断点：.part 长度。只有"带完成标记 + 标记值==expected + 实际长度==expected"
         // 才免网络直接提交；否则等长但无标记要走校验（小文件重下 / 大文件尾部比对）。
-        let resume_from = crate::large_file::part_file_size(&part_path).unwrap_or(0);
+        let resume_from = crate::download::part_file_size(&part_path).unwrap_or(0);
         if let Some(expected) = expected_size {
             if resume_from == expected && resume_from > 0 {
                 let trusted = can_commit_without_network(&part_path, expected);
@@ -190,7 +190,7 @@ pub async fn download_file(
                     }
                 }
                 if trusted || can_commit_without_network(&part_path, expected) {
-                    let result = crate::large_file::finish_download(&part_path, save_path, expected_size);
+                    let result = crate::download::finish_download(&part_path, save_path, expected_size);
                     match result {
                         Ok(size) => {
                             let _ = tokio::fs::remove_file(part_done_path(&part_path)).await;
@@ -265,7 +265,7 @@ pub async fn download_file(
                         if inner_attempt < MAX_ATTEMPTS { continue; }
                         return Err(anyhow!("416 完整但 .part 不可信"));
                     }
-                    match crate::large_file::finish_download(&part_path, save_path, expected_size) {
+                    match crate::download::finish_download(&part_path, save_path, expected_size) {
                         Ok(size) => {
                             let _ = tokio::fs::remove_file(part_done_path(&part_path)).await;
                             return Ok(size);
@@ -308,7 +308,7 @@ pub async fn download_file(
                 return Err(anyhow!(reason));
             }
             BodyAction::CommitComplete => {
-                match crate::large_file::finish_download(&part_path, save_path, expected_size) {
+                match crate::download::finish_download(&part_path, save_path, expected_size) {
                     Ok(size) => {
                         let _ = tokio::fs::remove_file(part_done_path(&part_path)).await;
                         return Ok(size);
@@ -376,7 +376,7 @@ pub async fn download_file(
         drop(file);
         // 流正常 EOF + 落盘后写完成标记，标记值为本轮结束时的 .part 大小。
         // 只有带此标记且大小匹配的 .part 才允许下次免网络直接提交。
-        let completed_size = crate::large_file::part_file_size(&part_path).unwrap_or(0);
+        let completed_size = crate::download::part_file_size(&part_path).unwrap_or(0);
         if tokio::fs::write(part_done_path(&part_path), completed_size.to_string())
             .await
             .is_err()
@@ -386,7 +386,7 @@ pub async fn download_file(
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let avg_kbps = if elapsed_ms > 0 { bytes_written_in_this_attempt * 1000 / elapsed_ms / 1024 } else { 0 };
-        let final_size = crate::large_file::part_file_size(&part_path).unwrap_or(0);
+        let final_size = crate::download::part_file_size(&part_path).unwrap_or(0);
         tracing::info!(
             file_id = %file_id,
             attempt,
@@ -405,7 +405,7 @@ pub async fn download_file(
         );
 
         // 原子提交：复用解析站通道的 finish_download（大小校验 + rename）。
-        match crate::large_file::finish_download(&part_path, save_path, expected_size) {
+        match crate::download::finish_download(&part_path, save_path, expected_size) {
             Ok(size) => {
                 let _ = tokio::fs::remove_file(part_done_path(&part_path)).await;
                 return Ok(size);
@@ -432,7 +432,7 @@ pub async fn download_file(
 mod download_e2e_tests {
     use super::download_file;
     use crate::api::range::part_done_path;
-    use crate::large_file::part_path_for;
+    use crate::download::part_path_for;
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};

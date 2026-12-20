@@ -62,7 +62,7 @@ pub(crate) fn can_commit_without_network(part_path: &std::path::Path, expected: 
     if marker != expected {
         return false;
     }
-    crate::large_file::part_file_size(part_path) == Some(expected)
+    crate::download::part_file_size(part_path) == Some(expected)
 }
 
 

@@ -12,5 +12,5 @@ pub use message::{error_policy, model, redact};
 // 用根级 re-export 保持调用点零改动。
 pub use config::{storage, resolver_store, switches, dedup_store, pending_deletes, inbox};
 pub mod dedup;
-pub mod large_file;
+pub mod download;
 pub mod notify;
