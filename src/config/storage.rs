@@ -57,9 +57,26 @@ fn write_bytes_locked(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 // ============================================================
 
 pub const STATE_FILE_NAME: &str = "state.json";
-pub const SECTION_TASKS: &str = "tasks";
-pub const SECTION_INBOX: &str = "inbox";
-pub const SECTION_DEDUP: &str = "dedup";
+
+// C4 前缀式 key：一个 key 自解释归属，不依赖"分节"这个隐含上下文。
+// 实施取舍：每分节一个前缀 key（内部仍是 map），而非每条记录一个 key——
+// 存量 1451 task，逐条 key 会让每次保存 O(N²) 读改写整个文件（性能灾难）。
+pub const KEY_TASKS: &str = "task:items";
+pub const KEY_INBOX: &str = "state:inbox";
+pub const KEY_DEDUP: &str = "state:dedup";
+pub const KEY_SWITCHES: &str = "state:switches";
+pub const KEY_DELETES: &str = "state:deletes";
+
+// 旧分节名：仅供迁移脚本读取旧 state.json 用；运行时代码在 Step7 切换前仍用 SECTION_* 别名。
+pub const LEGACY_SECTION_TASKS: &str = "tasks";
+pub const LEGACY_SECTION_INBOX: &str = "inbox";
+pub const LEGACY_SECTION_DEDUP: &str = "dedup";
+
+// SECTION_* 别名：Step7 完成切换前，运行时调用点继续用这些名字（值 = 旧分节名）。
+// Step7 会把调用点改成 KEY_* 并删除这些别名。
+pub const SECTION_TASKS: &str = LEGACY_SECTION_TASKS;
+pub const SECTION_INBOX: &str = LEGACY_SECTION_INBOX;
+pub const SECTION_DEDUP: &str = LEGACY_SECTION_DEDUP;
 pub const SECTION_SWITCHES: &str = "switches";
 pub const SECTION_PENDING_DELETES: &str = "pending_deletes";
 
