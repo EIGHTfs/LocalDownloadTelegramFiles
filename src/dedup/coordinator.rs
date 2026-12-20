@@ -5,29 +5,40 @@ use std::sync::{Mutex};
 
 
 use super::{now_unix_secs, CachedLink, PartialLinkState, PendingTask, FAIL_RETRY_DELAY_SECS};
-use super::state::{load_state, save_state};
+use super::state::{load_state, save_state, FailedTasks};
 
 pub struct DownloadCoordinator {
     done: Mutex<HashSet<String>>,
     pending: Mutex<HashMap<String, PendingTask>>,
     links: Mutex<HashMap<String, CachedLink>>,
     partial_links: Mutex<HashMap<String, PartialLinkState>>,
+    // 重试耗尽的任务（uid -> reason）：终态，不进 pending，ticker 不再捞起。
+    failed: Mutex<FailedTasks>,
     download_dir: PathBuf,
 }
 
 impl DownloadCoordinator {
     pub fn new(download_dir: &PathBuf) -> Self {
-        let (done, pending, links, partial_links) = load_state(download_dir);
+        let (done, pending, links, partial_links, failed) = load_state(download_dir);
         Self {
             done: Mutex::new(done),
             pending: Mutex::new(pending),
             links: Mutex::new(links),
             partial_links: Mutex::new(partial_links),
+            failed: Mutex::new(failed),
             download_dir: download_dir.clone(),
         }
     }
 
     // 判断某 id 是否已完成（供删消息决策使用）。
+    // 查询是否重试耗尽转了 failed 终态（供测试与未来的状态查询用）。
+    pub fn is_failed(&self, uid: &str) -> bool {
+        self.failed.lock()
+            .ok()
+            .map(|failed| failed.contains_key(uid))
+            .unwrap_or(false)
+    }
+
     pub fn is_done(&self, uid: &str) -> bool {
         self.done.lock()
             .ok()
@@ -212,13 +223,38 @@ impl DownloadCoordinator {
         self.release_lock(uid);
     }
 
+    // 重试耗尽：转终态 failed——从 pending 移除、记入 failed（落盘为 {"state":"failed"}），
+    // 释放锁。load_state 不会把 failed 放回 pending，ticker/recover 都不再捞起，
+    // 从而避免一个失败任务无限重试（实测：mehrnet getFile 持续超时导致任务每 30s 重投一次）。
+    pub fn mark_failed_exhausted(&self, uid: &str, reason: &str) {
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.remove(uid);
+        }
+        {
+            let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+            failed.insert(uid.to_string(), reason.to_string());
+        }
+        self.flush();
+        self.release_lock(uid);
+    }
+
     // 只更新 retry_at 并落盘，不释放锁：spawn 内原地重试时用，
     // 保证后台 ticker 看不到"锁已失效"，不会重复投递同一任务。
     pub fn set_retry_at(&self, uid: &str, delay_secs: i64) {
+        self.set_retry_at_with_attempts(uid, delay_secs, None);
+    }
+
+    // 同时更新累计失败次数（跨 spawn 持久化）：原地重试每次失败都调它，
+    // 崩溃后重启仍能从 task:items 读回 attempts，不会把计数重置为 0 而无限重试。
+    pub fn set_retry_at_with_attempts(&self, uid: &str, delay_secs: i64, attempts: Option<u32>) {
         {
             let mut pending = self.pending.lock().unwrap_or_else(|err| err.into_inner());
             if let Some(task) = pending.get_mut(uid) {
                 task.retry_at = now_unix_secs() + delay_secs;
+                if let Some(count) = attempts {
+                    task.attempts = count;
+                }
             }
         }
         self.flush();
@@ -251,7 +287,8 @@ impl DownloadCoordinator {
         let pending = self.pending.lock().ok().map(|g| g.clone()).unwrap_or_default();
         let links = self.links.lock().ok().map(|g| g.clone()).unwrap_or_default();
         let partial_links = self.partial_links.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(err) = save_state(&self.download_dir, &done, &pending, &links, &partial_links) {
+        let failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(err) = save_state(&self.download_dir, &done, &pending, &links, &partial_links, &failed) {
             eprintln!("保存下载状态失败: {}", err);
         }
     }
@@ -323,6 +360,7 @@ mod tests {
 
     fn task(uid: &str) -> PendingTask {
         PendingTask {
+            attempts: 0,
             file_id: "F".to_string(),
             file_unique_id: uid.to_string(),
             chat_id: -100,
@@ -387,6 +425,47 @@ mod tests {
         // 重试耗尽：mark_failed 释放锁，交 ticker。
         coordinator.mark_failed("UID_RETRY");
         assert!(!coordinator.lock_alive("UID_RETRY"), "mark_failed 必须释放锁");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod failed_terminal_tests {
+    use super::*;
+
+    #[test]
+    fn mark_failed_exhausted_removes_from_pending_and_never_returns() {
+        let dir = std::env::temp_dir().join(format!(
+            "ldtf-failed-term-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let coordinator = DownloadCoordinator::new(&dir);
+        let task = PendingTask {
+            file_id: "F".into(),
+            file_unique_id: "UID_FAIL".into(),
+            message_id: 1,
+            chat_id: -100,
+            chat_username: None,
+            size: None,
+            retry_at: 0,
+            attempts: 9,
+            name: "x.zip".into(),
+            save_path: dir.join("x.zip").to_string_lossy().to_string(),
+        };
+        assert!(coordinator.try_acquire(&task).0);
+        coordinator.set_retry_at_with_attempts("UID_FAIL", 0, Some(10));
+        coordinator.mark_failed_exhausted("UID_FAIL", "getFile timeout");
+
+        assert!(coordinator.is_failed("UID_FAIL"), "应记为 failed 终态");
+        assert!(!coordinator.is_done("UID_FAIL"), "failed 不是成功");
+        assert!(coordinator.pending.lock().unwrap().get("UID_FAIL").is_none(), "应从 pending 移除");
+        assert!(coordinator.due_retry_tasks(i64::MAX).iter().all(|t| t.file_unique_id != "UID_FAIL"),
+                "ticker 不应再捞起 failed 任务");
+        // 重启后 load_state 也不应把它放回 pending。
+        let reloaded = DownloadCoordinator::new(&dir);
+        assert!(reloaded.is_failed("UID_FAIL"), "failed 应从磁盘恢复");
+        assert!(reloaded.pending.lock().unwrap().get("UID_FAIL").is_none(), "重启后仍在 failed 终态");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

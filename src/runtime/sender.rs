@@ -179,6 +179,7 @@ pub(crate) fn handle_message(state: &AppState, msg: &Value) -> bool {
         &occupied,
     );
     let task = dedup::PendingTask {
+        attempts: 0,
         file_id: meta.file_id.clone(),
         file_unique_id: meta.file_unique_id.clone(),
         message_id,

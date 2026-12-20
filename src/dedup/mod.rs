@@ -27,6 +27,8 @@ pub struct PendingTask {
     // 下次允许重试的 unix 秒；0=立即可试。失败后由 mark_failed 设为 now+退避，
     // 后台 tick 到期才重新投递（避免失败任务无间隔重试）。
     pub retry_at: i64,
+    // 跨 spawn 累计失败次数：达到 MAX_RETRY_ATTEMPTS 后转 failed 终态，不再无限重试。
+    pub attempts: u32,
     pub name: String,
     pub save_path: String,
 }

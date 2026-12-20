@@ -6,6 +6,8 @@ use std::path::Path;
 
 use super::{now_unix_secs, state_file, CACHE_STATUS, CachedLink, PartialLinkState, PendingTask, TaskState};
 
+pub(super) type FailedTasks = HashMap<String, String>; // uid -> reason
+
 pub(super) fn load_state(
     download_dir: &Path,
 ) -> (
@@ -13,14 +15,16 @@ pub(super) fn load_state(
     HashMap<String, PendingTask>,
     HashMap<String, CachedLink>,
     HashMap<String, PartialLinkState>,
+    FailedTasks,
 ) {
     let path = state_file(download_dir);
-    // C3/C4：优先读新前缀 key（task:items）；没有则读旧分节 tasks（迁移前过渡）。
+    // C3/C4：读新前缀 key（task:items）。
     let value: Value = match crate::storage::load_section(&path, crate::storage::KEY_TASKS) {
         Some(value) => value,
-        None => return (HashSet::new(), HashMap::new(), HashMap::new(), HashMap::new()),
+        None => return (HashSet::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new()),
     };
     let mut done = HashSet::new();
+    let mut failed: FailedTasks = HashMap::new();
     let mut pending = HashMap::new();
     let mut links = HashMap::new();
     let mut partial_links = HashMap::new();
@@ -52,13 +56,18 @@ pub(super) fn load_state(
                             pending.insert(key, task);
                         }
                     }
+                    // Retry-exhausted terminal state: record as failed, never re-queued by ticker.
+                    Value::Object(_) if tag == Some("failed") => {
+                        let reason = val.get("reason").and_then(Value::as_str).unwrap_or("").to_string();
+                        failed.insert(key.clone(), reason);
+                    }
                     _ => {}
                 }
             }
         }
         _ => {}
     }
-    (done, pending, links, partial_links)
+    (done, pending, links, partial_links, failed)
 }
 
 // C3：从 JSON 对象解析 PendingTask（显式状态或旧 downloading 格式均支持）。
@@ -85,6 +94,7 @@ fn parse_pending(value: &Value) -> Option<PendingTask> {
         chat_username: value.get("chat_username").and_then(Value::as_str).map(str::to_string),
         size: value.get("size").and_then(Value::as_u64).filter(|n| *n > 0),
         retry_at: value.get("retry_at").and_then(Value::as_i64).unwrap_or(0),
+        attempts: value.get("attempts").and_then(Value::as_u64).unwrap_or(0) as u32,
         name: value.get("name")?.as_str()?.to_string(),
         save_path: value.get("save_path")?.as_str()?.to_string(),
     })
@@ -154,11 +164,16 @@ pub(super) fn save_state(
     pending: &HashMap<String, PendingTask>,
     links: &HashMap<String, CachedLink>,
     partial_links: &HashMap<String, PartialLinkState>,
+    failed: &FailedTasks,
 ) -> AnyResult<()> {
     let path = state_file(download_dir);
     let mut object = serde_json::Map::new();
     for id in done {
         object.insert(id.clone(), json!({"state": "done"}));
+    }
+    // 重试耗尽的任务写终态 failed：load_state 不会把它放回 pending，ticker 不再捞起。
+    for (uid, reason) in failed {
+        object.insert(uid.clone(), json!({"state": "failed", "reason": reason}));
     }
     for (uid, task) in pending {
         object.insert(uid.clone(), json!({
@@ -170,6 +185,7 @@ pub(super) fn save_state(
             "chat_username": task.chat_username,
             "size": task.size,
             "retry_at": task.retry_at,
+            "attempts": task.attempts,
             "name": task.name,
             "save_path": task.save_path,
         }));
@@ -226,6 +242,7 @@ mod tests {
 
     fn sample_task(uid: &str) -> PendingTask {
         PendingTask {
+            attempts: 0,
             file_id: "FID1".to_string(),
             file_unique_id: uid.to_string(),
             message_id: 36,
@@ -243,7 +260,7 @@ mod tests {
     fn load_state_reads_done_and_pending() {
         let dir = fresh_test_dir("state");
         fs::write(state_file(&dir), r#"{"task:items":{"UID_DONE":{"state":"done"},"UID_PEND":{"state":"downloading","file_id":"F","file_unique_id":"UID_PEND","message_id":9,"chat_id":-100,"name":"n.zip","save_path":"p"}}}"#).unwrap();
-        let (done, pending, links, _partial_links) = load_state(&dir);
+        let (done, pending, links, _partial_links, _failed) = load_state(&dir);
         assert!(done.contains("UID_DONE"));
         let task = pending.get("UID_PEND").expect("pending 应加载");
         assert_eq!(task.message_id, 9);
@@ -266,7 +283,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let (done, pending, links, _partial_links) = load_state(&dir);
+        let (done, pending, links, _partial_links, _failed) = load_state(&dir);
         assert!(done.is_empty() && pending.is_empty());
         assert_eq!(links.get("UID_LIVE").expect("未过期缓存应加载").url, "http://live");
         assert!(!links.contains_key("UID_OLD"), "过期缓存加载时应忽略");
@@ -282,7 +299,7 @@ mod tests {
         let pending: HashMap<String, PendingTask> = HashMap::new();
         let links: HashMap<String, CachedLink> = HashMap::new();
         let partials: HashMap<String, PartialLinkState> = HashMap::new();
-        super::save_state(&dir, &done, &pending, &links, &partials).unwrap();
+        super::save_state(&dir, &done, &pending, &links, &partials, &Default::default()).unwrap();
         let raw: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(state_file(&dir)).unwrap()).unwrap();
         assert!(raw.get("task:items").is_some(), "应写 task:items 新 key");

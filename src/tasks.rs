@@ -11,6 +11,10 @@ use std::time::Duration;
 // 需求：失败任务继续占 task 槽（不占下载 permit），避免被新任务系统性挤到最后。
 const INLINE_RETRY_ATTEMPTS: u32 = 2;
 const INLINE_RETRY_DELAY: Duration = Duration::from_secs(10);
+// 跨 spawn 累计失败上限：超过则转 failed 终态，不再被 ticker 无限重投。
+// 需求：实测 mehrnet getFile 持续超时时，任务每 30s 被重新投递一次，永不停止；
+//      消息可能已被用户删除，继续重试无意义且刷屏。10 次 ≈ 原地 2 次 × 5 轮。
+const MAX_RETRY_ATTEMPTS: u32 = 10;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -131,7 +135,11 @@ async fn process_task(
     };
     // 失败不出队：在本 task 内原地退避重试，重试期间保持锁（ticker 不会重复投递），
     // 每次失败都把 retry_at 落盘作崩溃兜底；退出时才释放锁交 ticker。
-    let mut attempt = 0u32;
+    // 两本账：inline_attempt 只管"本次 spawn 内原地重试几次"（失败不出队、避免被新任务挤掉）；
+    // total_attempts 是跨 spawn 累计失败次数（持久化在 task.attempts），用于全局上限。
+    let mut inline_attempt = 0u32;
+    let mut total_attempts = task.attempts;
+    let mut exhausted = false;
     let mut current_resume = resume;
     let outcome = loop {
         let result = download::download(
@@ -165,17 +173,36 @@ async fn process_task(
                 (None, err.to_string())
             }
         };
-        attempt += 1;
-        if attempt > INLINE_RETRY_ATTEMPTS {
-            // 重试耗尽：返回最后一次失败，由下面 mark_failed 释放锁交给 ticker。
+        inline_attempt += 1;
+        total_attempts += 1;
+        if total_attempts >= MAX_RETRY_ATTEMPTS {
+            // 累计失败超限：转 failed 终态，不再交 ticker（避免对已删除消息/持久故障无限重试）。
+            tracing::error!(total_attempts, uid = %task.file_unique_id, "重试次数耗尽，转 failed 终态");
+            exhausted = true;
             break download::DownloadOutcome::NeedsManual {
                 url: failure_reason.0,
                 reason: failure_reason.1,
             };
         }
-        // 保持锁 + 落盘 retry_at 兜底；不释放锁 → ticker 不会重复投递。
-        coordinator.set_retry_at(&task.file_unique_id, INLINE_RETRY_DELAY.as_secs() as i64);
-        tracing::warn!(attempt, reason = %failure_reason.1, "下载失败，task 内原地重试（保持锁）");
+        if inline_attempt > INLINE_RETRY_ATTEMPTS {
+            // 本次 spawn 内原地重试用完：累计次数落盘，交回 ticker（由 mark_failed 释放锁）。
+            coordinator.set_retry_at_with_attempts(
+                &task.file_unique_id,
+                10, // 交回 ticker 的退避秒数，与 dedup::FAIL_RETRY_DELAY_SECS 一致
+                Some(total_attempts),
+            );
+            break download::DownloadOutcome::NeedsManual {
+                url: failure_reason.0,
+                reason: failure_reason.1,
+            };
+        }
+        // 保持锁 + 落盘 retry_at 与累计次数兜底；不释放锁 → ticker 不会重复投递。
+        coordinator.set_retry_at_with_attempts(
+            &task.file_unique_id,
+            INLINE_RETRY_DELAY.as_secs() as i64,
+            Some(total_attempts),
+        );
+        tracing::warn!(inline_attempt, total_attempts, reason = %failure_reason.1, "下载失败，task 内原地重试（保持锁）");
         tokio::time::sleep(INLINE_RETRY_DELAY).await;
         // 重试时从 .part 断点续传（第一次可能不是 resume）。
         current_resume = true;
@@ -189,8 +216,13 @@ async fn process_task(
             download::DownloadOutcome::Downloaded(size)
         }
         download::DownloadOutcome::NeedsManual { url, reason } => {
-            tracing::warn!(reason = %reason, url = url.as_deref().unwrap_or(""), "下载失败，保留消息待手动处理");
-            coordinator.mark_failed(&task.file_unique_id);
+            if exhausted {
+                // 超限：转 failed 终态（从 pending 移除），ticker/recover 都不再捞起。
+                coordinator.mark_failed_exhausted(&task.file_unique_id, &reason);
+            } else {
+                tracing::warn!(reason = %reason, url = url.as_deref().unwrap_or(""), "下载失败，保留消息待手动处理");
+                coordinator.mark_failed(&task.file_unique_id);
+            }
             download::DownloadOutcome::NeedsManual { url, reason }
         }
     }
