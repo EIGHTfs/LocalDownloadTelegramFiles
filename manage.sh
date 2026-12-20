@@ -53,8 +53,10 @@ start_bot() {
     fi
     # setsid 让 bot 成为新进程组 leader，pgid = 其 pid。
     # bot.log 每次启动清空（只保留本次运行的日志）；完整历史在 logs/ 目录由程序自身轮转记录。
+    # 关键：必须先 cd 到项目根再 exec——bot 用相对路径找 .env/config/downloads，
+    #       若继承调用者 cwd（如 ~），会报 "TELEGRAM_BOT_TOKEN 未设置" 而启动失败。
     : > "$LOG"
-    setsid "$BIN" >> "$LOG" 2>&1 < /dev/null &
+    setsid bash -c 'cd "$1" && exec "$2"' _ "$ROOT" "$BIN" >> "$LOG" 2>&1 < /dev/null &
     local pid=$!
     echo "$pid" > "$PID_FILE"
     sleep 5
