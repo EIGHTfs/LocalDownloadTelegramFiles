@@ -56,14 +56,24 @@ pub async fn tasks(State(state): State<WebState>) -> Json<Vec<TaskView>> {
 // 统计：pending 数 + 从 state.json 的 tasks 分节数 done/failed。
 pub async fn stats(State(state): State<WebState>) -> Json<StatsView> {
     let pending_count = state.coordinator.pending_tasks().len();
-    // tasks 分节是 uid -> 状态字符串（done/failed/...）；文件损坏则按 0 计，不影响 API 可用。
-    let statuses: std::collections::HashMap<String, String> =
+    // tasks 分节是混合类型：完成是字符串 "done"/"failed"，下载中是对象 {status:"downloading",...}。
+    // 必须用 Value 读整个分节再逐项判断；用 HashMap<String,String> 会因混合类型整体反序列化失败，
+    // 被 unwrap_or_default() 吞成 0（现象：新下载时"已完成"瞬间归零，下载完又恢复）。
+    let statuses: std::collections::HashMap<String, serde_json::Value> =
         crate::storage::load_section(&state.config.download_dir.join("state.json"), "tasks")
             .unwrap_or_default();
     let mut done_count = 0;
     let mut failed_count = 0;
     for status in statuses.values() {
-        match status.as_str() {
+        let label = match status {
+            serde_json::Value::String(text) => text.as_str(),
+            serde_json::Value::Object(map) => map
+                .get("status")
+                .and_then(|value| value.as_str())
+                .unwrap_or(""),
+            _ => "",
+        };
+        match label {
             "done" => done_count += 1,
             "failed" => failed_count += 1,
             _ => {}

@@ -133,3 +133,35 @@ async fn readonly_endpoints_return_valid_json() {
     assert!(body["done_count"].is_u64(), "stats 应含 done_count");
     handle.abort();
 }
+
+// 回归测试：tasks 分节是混合类型（done 字符串 + downloading 对象），
+// 用 HashMap<String,String> 读会整体失败导致 done 归零；这里验证混合类型仍能正确计数。
+#[tokio::test]
+async fn stats_counts_mixed_task_state_types() {
+    let state = test_state();
+    let state_path = state.download_dir.join("state.json");
+    std::fs::write(
+        &state_path,
+        r#"{"tasks":{
+            "UID_DONE_1":"done",
+            "UID_DONE_2":"done",
+            "UID_FAILED":"failed",
+            "UID_PENDING":{"status":"downloading","name":"a.zip","size":1043}
+        }}"#,
+    )
+    .expect("写 state.json 失败");
+
+    let (base, handle) = spawn_test_server(state, "t").await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("{}/api/stats", base))
+        .header("authorization", "Bearer t")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["done_count"], 2, "两个 done 字符串应计入");
+    assert_eq!(body["failed_count"], 1, "failed 应计入");
+    handle.abort();
+}
